@@ -52,5 +52,5 @@ USER 10001
 EXPOSE 8000
 # Used by Docker / docker compose. Azure Container Apps ignores it and uses its own probes (see DEPLOY.md).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s \
-  CMD python3 -c "import os, urllib.request; p = os.getenv('CP_PORT') or os.getenv('PORT') or '8000'; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % p, timeout=4)"
+  CMD python3 -c "import os, urllib.request; p = os.getenv('CP_PORT') or os.getenv('PORT') or '8000'; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % p, timeout=4)"
 CMD ["python3", "run.py"]

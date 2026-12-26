@@ -8,7 +8,7 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    healthCheckPath: /api/health
+    healthCheckPath: /healthz      # tiny probe: stays fast while a design is being generated
     autoDeploy: true            # every push to GitHub redeploys the site
     envVars:
       - key: CP_PUBLIC          # public-site mode: listens on 0.0.0.0, rate limits on, admin pages off

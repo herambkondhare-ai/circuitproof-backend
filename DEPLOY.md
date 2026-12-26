@@ -194,7 +194,7 @@ The studio is served by the same server as the API, so no `CP_CORS_ORIGINS` chan
   `CP_OUTPUT_DIR` only; do not put the SQLite database `CP_DB` on a network share.)
 - **Health checks.** Azure checks that port 8000 answers (it allows up to 4 minutes for the first start).
   For a deeper check: portal → Container App → **Containers** → **Edit and deploy** → container → **Health
-  probes** → *Liveness*: HTTP GET `/api/health`, port 8000, period 30 s, failure threshold 3.
+  probes** → *Liveness*: HTTP GET `/healthz`, port 8000, period 30 s, failure threshold 3.
 - **Long requests.** Azure closes a single HTTP request after about 4 minutes. Generation runs as a background
   job that the studio polls, so this only matters for very large synchronous PCB layouts.
 - **Logs are not stored** (`--logs-destination none`, which avoids Log Analytics charges). `-Action logs` shows

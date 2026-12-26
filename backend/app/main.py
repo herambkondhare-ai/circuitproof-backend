@@ -262,6 +262,22 @@ def quota(request: Request):
             "access": {"token_required": settings.REQUIRE_TOKEN}}
 
 
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    """Liveness probe for the hosting platform. async: answered on the event loop, never queued behind design work
+    in the thread pool, and touches nothing (no database, no files) so it stays fast on a tiny, busy CPU."""
+    return {"ok": True}
+
+
+def _background_priority():
+    """Lower this worker thread's CPU priority (Linux nice +10), so health checks and progress polls stay quick while
+    a design is being generated on a small host. Best effort: no-op where unsupported."""
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+    except (AttributeError, OSError):
+        pass
+
+
 @app.get("/api/health")
 def health(request: Request):
     info = llm.info()
@@ -459,6 +475,7 @@ def _run_job(job, req, adm, client):
     def on_stage(stage):
         job["stage"] = stage
 
+    _background_priority()   # this thread exists only for this job, so the lower priority dies with it
     try:
         with watching(on_stage):
             # Waiting here means another generation is running: the job stays "queued" until it gets its turn.
