@@ -281,7 +281,20 @@ def health(request: Request):
         "generation": {"busy": generation_lock.locked(), "budget_s": GEN_BUDGET_S,
                        "queued": sum(1 for j in JOBS.values() if j["status"] in ("queued", "running"))},
         "stats": {"total_components": store.count_parts(), "planner_catalog": len(store.catalog())},
+        "memory_mb": _memory_mb(),
     }
+
+
+def _memory_mb():
+    """Resident memory of this server process in MB (Linux), or None. Shows how close a small host is to its limit."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 class Admission:

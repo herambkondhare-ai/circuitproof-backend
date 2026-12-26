@@ -19,6 +19,8 @@ services:
         value: "1"
       - key: CP_PROXY_HOPS
         value: "1"
+      - key: CP_PCB_CONCURRENCY # one PCB layout at a time: the free plan has only 512 MB of memory
+        value: "1"
       - key: CP_LLM_PROVIDER
         value: nvidia
       - key: CP_LLM_MODEL

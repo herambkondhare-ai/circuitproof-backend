@@ -1224,12 +1224,19 @@ function applyFeatureFlags() {
 }
 
 // Backend Health Check
+// A free cloud server can be slow while it works on a design or wakes from sleep: only report it as disconnected
+// after several missed checks in a row, and say so in words that fit a hosted site.
+let healthMisses = 0;
 async function checkBackendHealth() {
   const pill = $("#status-pill");
   try {
-    const res = await fetch(API_BASE + "/api/health");
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    let res;
+    try { res = await fetch(API_BASE + "/api/health", { signal: ctl.signal }); } finally { clearTimeout(timer); }
     if (!res.ok) throw new Error("Status " + res.status);
     const data = await res.json();
+    healthMisses = 0;
     pill.classList.remove("error");
     pill.classList.add("connected");
     pill.innerHTML = `<b></b>Connected · ${(data.stats?.total_components ?? 0).toLocaleString()} parts with facts`;
@@ -1248,10 +1255,17 @@ async function checkBackendHealth() {
     renderFreeLeft();
     applyFeatureFlags();
   } catch (err) {
+    healthMisses += 1;
+    const local = ["localhost", "127.0.0.1", ""].includes(location.hostname);
+    if (healthMisses < 3) {               // one slow answer is not an outage
+      pill.innerHTML = `<b></b>Server busy · reconnecting…`;
+      return;
+    }
     pill.classList.remove("connected");
     pill.classList.add("error");
-    pill.innerHTML = `<b></b>Backend Disconnected`;
-    $("#backend-status-hint").textContent = "Backend offline (connect on :8000)";
+    pill.innerHTML = local ? `<b></b>Backend Disconnected` : `<b></b>Server waking up or restarting…`;
+    $("#backend-status-hint").textContent = local ? "Backend offline (connect on :8000)"
+      : "The free server sleeps when idle and can restart under load; it comes back within a minute.";
   }
 }
 checkBackendHealth();
@@ -1316,11 +1330,16 @@ async function runGenerationJob(body, onProgress) {
     await new Promise(r => setTimeout(r, JOB_POLL_MS));
     try {
       const poll = await fetch(API_BASE + "/api/generate-jobs/" + encodeURIComponent(job.job_id));
+      if (poll.status === 404) {         // jobs live in memory: the server restarted and this one is gone
+        throw Object.assign(new Error("The server restarted while working on your design (the free host can " +
+          "restart when it runs out of memory). Please press Generate again."), { code: "server_restarted", fatal: true });
+      }
       if (!poll.ok) throw new Error(await apiError(poll));
       job = await poll.json();
       misses = 0;
     } catch (err) {
-      if (++misses >= 5) throw err;  // tolerate brief hiccups, give up after ~7 s of failed polls
+      // tolerate a slow or restarting server for about a minute before giving up
+      if (err.fatal || ++misses >= 40) throw err;
     }
   }
 }
