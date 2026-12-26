@@ -270,6 +270,18 @@ textarea:focus, input:focus, select:focus, button:focus-visible {
   border-color: var(--blue);
 }
 .mut { color: var(--tx2); }
+
+/* AI key (free tries, then bring your own key) */
+.aikey-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; font-size: 11px; }
+.aikey-row .btn-secondary { padding: 2px 8px; font-size: 11px; }
+.aikey-row .free-out { color: var(--warn); }
+.aikey-panel { background: var(--bg); border: 1px solid var(--bd); border-radius: 6px; padding: 9px 12px; margin-top: 6px; font-size: 11px; line-height: 1.5; }
+.aikey-panel[hidden] { display: none; }
+.aikey-panel label { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; color: var(--tx2); }
+.aikey-panel input { width: 100%; background: var(--el); border: 1px solid var(--bd); border-radius: 6px; color: var(--tx); padding: 6px 10px; font: 12px var(--mono); }
+.aikey-panel a { color: var(--blue); }
+.aikey-panel p { margin: 6px 0; }
+.aikey-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .mono { font-family: var(--mono); }
 
 /* Messages */
@@ -613,6 +625,33 @@ footer a:hover { color: var(--blue); }
             <span>Generate Design →</span>
           </button>
           
+          <div class="aikey-row">
+            <span id="free-left" class="mut" aria-live="polite"></span>
+            <button class="btn-secondary" id="aikey-toggle" aria-expanded="false" aria-controls="aikey-panel">AI key</button>
+          </div>
+          <div class="aikey-panel" id="aikey-panel" hidden>
+            <label for="aikey-provider">Provider
+              <select id="aikey-provider">
+                <option value="nvidia">NVIDIA</option>
+                <option value="google">Google Gemini</option>
+              </select>
+            </label>
+            <input type="password" id="aikey-input" autocomplete="off" spellcheck="false" maxlength="200"
+                   aria-label="Your API key" placeholder="Paste your API key (nvapi-... or AIza...)">
+            <p>Get a free key: <a href="https://build.nvidia.com/" target="_blank" rel="noopener noreferrer">build.nvidia.com</a>
+              (NVIDIA) or <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com</a> (Google Gemini).</p>
+            <p class="mut">Your key stays in this browser (local storage) and is sent only to this server, only with your own
+              design requests. The server uses it for that design and never stores it.</p>
+            <div class="aikey-actions">
+              <button class="btn" id="aikey-save" style="padding:3px 10px;font-size:11px">Use this key</button>
+              <button class="btn-secondary" id="aikey-clear" style="padding:2px 8px;font-size:11px">Remove key</button>
+              <span id="aikey-msg" class="mut" aria-live="polite"></span>
+            </div>
+          </div>
+
+          <label class="mut" style="display:flex;gap:6px;align-items:center;font-size:11px;margin-top:8px">
+            <input type="checkbox" id="make-pcb" checked> Also place &amp; route the PCB (2 layers, Gerbers included)
+          </label>
           <div class="flow" id="flow" aria-label="Synthesis pipeline progress"></div>
           
           <h5 class="mut" style="margin:14px 0 6px;font-size:10px;letter-spacing:.08em">COPILOT ANALYSIS</h5>
@@ -633,6 +672,14 @@ footer a:hover { color: var(--blue); }
             <div class="art">
               <span id="art-rep-name">audit_report.md</span>
               <button class="btn-secondary" id="dl-rep-btn" style="padding:2px 8px">Download</button>
+            </div>
+            <div class="art" id="art-pcb-row" style="display:none">
+              <span id="art-pcb-name">board.kicad_pcb</span>
+              <button class="btn-secondary" id="dl-pcb-btn" style="padding:2px 8px">Download</button>
+            </div>
+            <div class="art" id="art-fab-row" style="display:none">
+              <span id="art-fab-name">fabrication.zip</span>
+              <button class="btn-secondary" id="dl-fab-btn" style="padding:2px 8px">Download</button>
             </div>
           </div>
         </div>
@@ -822,11 +869,41 @@ footer a:hover { color: var(--blue); }
       </div>
     </section>
 
+    <!-- View 9: PCB Layout -->
+    <section class="view" id="pcb-view">
+      <div class="fullview">
+        <div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+          <div style="flex:1;min-width:240px">
+            <h3 style="margin:0 0 4px;font-size:15px">Automatic PCB Layout</h3>
+            <p class="mut" style="margin:0">Footprints, placement and 2-layer routing for the current design, checked for clearance on exact geometry. Download the KiCad board or a ready-to-order fabrication zip.</p>
+          </div>
+          <label class="mut" style="font-size:11px">Track <input id="pcb-track" type="number" step="0.05" min="0.15" max="1" value="0.25" style="width:64px"> mm</label>
+          <label class="mut" style="font-size:11px">Clearance <input id="pcb-clr" type="number" step="0.05" min="0.1" max="0.6" value="0.2" style="width:64px"> mm</label>
+          <label class="mut" style="font-size:11px"><input type="checkbox" id="pcb-holes" checked> M3 mounting holes</label>
+          <button class="btn" id="pcb-run">Lay out current design →</button>
+          <label class="btn-secondary" style="cursor:pointer">Upload .kicad_sch<input type="file" id="pcb-upload" accept=".kicad_sch" hidden></label>
+        </div>
+        <div class="chips" id="pcb-chips"></div>
+        <div class="two" style="flex:1">
+          <div class="panel" style="margin:0">
+            <div class="ph">Board Preview <span class="mut" style="margin-left:auto;font-size:10px">red: top copper · blue: bottom · white: vias · yellow dashes: unrouted</span></div>
+            <div class="pb" id="pcb-preview" style="display:grid;place-items:center;background:#0b1220;overflow:auto">
+              <div class="empty">No board yet. Generate a design with "Also place &amp; route the PCB" ticked, click "Lay out current design", or upload a .kicad_sch.</div>
+            </div>
+          </div>
+          <div class="panel" style="margin:0">
+            <div class="ph">Downloads &amp; Layout Report</div>
+            <div class="pb" id="pcb-side" style="font-size:12px"><div class="empty">The layout report appears here.</div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
   </main>
 
   <!-- 4. Footer -->
   <footer>
-    <span>⚡ CircuitProof v2.0.0</span>
+    <span>⚡ CircuitProof v2.1.0</span>
     <span>•</span>
     <span><a href="/privacy" target="_blank">Privacy</a></span>
     <span><a href="/terms" target="_blank">Terms</a></span>
@@ -858,6 +935,7 @@ footer a:hover { color: var(--blue); }
       <div><b>Schematic File:</b> <span id="ty-sch-name" style="color:var(--ok)">design.kicad_sch</span></div>
       <div><b>Audit Report:</b> <span id="ty-rep-name" style="color:var(--ok)">audit_report.md</span></div>
       <div><b>Referee Findings:</b> <span id="ty-find-count">6 checks completed</span></div>
+      <div><b>KiCad ERC:</b> <span id="ty-erc">not run</span></div>
     </div>
     <div style="display:flex;gap:10px;justify-content:flex-end">
       <button class="btn-secondary" id="ty-close-btn">Close</button>
@@ -882,11 +960,49 @@ footer a:hover { color: var(--blue); }
 <script>
 const $ = s => document.querySelector(s);
 const API_BASE = window.location.origin;
+const esc = t => escapeHtml(t ?? "");
+
+// Access code for servers that require one (sent as X-CP-Token; never put in URLs)
+let SERVER = { access: {}, features: { pcb: true, scan: true, mistake_writes: true } };
+function storedToken() { try { return localStorage.getItem("circuitproof_token") || ""; } catch (e) { return ""; } }
+function authHeaders(extra = {}) {
+  const t = storedToken();
+  return t ? { ...extra, "X-CP-Token": t } : extra;
+}
+async function apiFetch(path, opts = {}, retry = true) {
+  const res = await fetch(API_BASE + path, { ...opts, headers: authHeaders(opts.headers || {}) });
+  if (res.status === 401 && retry) {
+    const code = window.prompt("This CircuitProof server needs an access code to run designs. Enter it here:");
+    if (code) {
+      try { localStorage.setItem("circuitproof_token", code.trim()); } catch (e) {}
+      return apiFetch(path, opts, false);
+    }
+  }
+  return res;
+}
+
+// Personal AI key (bring your own key). Kept in this browser only; sent as headers with generate requests.
+const LLM_KEY_STORE = "circuitproof_llm_key", LLM_PROVIDER_STORE = "circuitproof_llm_provider";
+const LLM_PROVIDERS = { nvidia: "NVIDIA", google: "Google Gemini" };
+let FREE = null;  // free tries for this visitor, from /api/health
+const MEM_STORE = {};  // fallback for this tab when browser storage is blocked
+function lsGet(k) { try { return localStorage.getItem(k) || MEM_STORE[k] || ""; } catch (e) { return MEM_STORE[k] || ""; } }
+function lsSet(k, v) {
+  MEM_STORE[k] = v || "";
+  try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (e) {}
+}
+function userProvider() { const p = lsGet(LLM_PROVIDER_STORE); return LLM_PROVIDERS[p] ? p : "nvidia"; }
+function userKey() { return lsGet(LLM_KEY_STORE).trim(); }
+function generateHeaders(extra = {}) {
+  const k = userKey();
+  return k ? { ...extra, "X-CP-LLM-Key": k, "X-CP-LLM-Provider": userProvider() } : extra;
+}
 
 // Navigation items matching sidebar
 const NAV = [
   ["✦", "AI Design Studio", "studio"],
   ["⌗", "Schematic Workspace", "schematic-view"],
+  ["▦", "PCB Layout", "pcb-view"],
   ["✔", "Verification Center", "verify"],
   ["▤", "Component Library", "components-view"],
   ["❖", "Design Recipes", "recipes-view"],
@@ -903,7 +1019,8 @@ const META_DESCRIPTIONS = {
   "recipes-view": "Reference designs that pass the referee.",
   "mistakes-view": "Continuous learning mistake memory cataloging observed violations and engineering fixes.",
   "scanner-view": "Recursive KiCad schematic crawler extracting symbol libraries into SQLite.",
-  "reports-view": "Automated engineering audit reports with full pass/fail verification matrices."
+  "reports-view": "Automated engineering audit reports with full pass/fail verification matrices.",
+  "pcb-view": "Automatic placement and 2-layer routing to a KiCad board, with Gerbers, drill files, BOM and pick-and-place."
 };
 
 // State
@@ -1026,6 +1143,7 @@ function switchView(viewId, title, navBtn) {
   if (viewId === "mistakes-view") loadMistakes();
   if (viewId === "reports-view") renderReportView();
   if (viewId === "schematic-view") renderSchematicCode();
+  if (viewId === "pcb-view") renderPcbView();
 }
 
 $("#home-logo").onclick = () => switchView("studio", "AI Design Studio", $("#nav button"));
@@ -1096,6 +1214,15 @@ function escapeHtml(t) {
   return String(t).replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch]));
 }
 
+function applyFeatureFlags() {
+  const f = SERVER.features;
+  document.querySelectorAll("#nav button").forEach(b => {
+    if (b.dataset.t === "Project Scanner") b.style.display = f.scan ? "" : "none";
+  });
+  const form = $("#save-mistake-btn")?.closest(".panel");
+  if (form) form.style.display = f.mistake_writes ? "" : "none";
+}
+
 // Backend Health Check
 async function checkBackendHealth() {
   const pill = $("#status-pill");
@@ -1113,7 +1240,13 @@ async function checkBackendHealth() {
     if (data.symbols_ready && idx.state && !idx.ready && !idx.error) {
       symText = `indexing KiCad library ${Math.round((idx.progress || 0) * 100)}%`;
     }
-    $("#backend-status-hint").textContent = `v${data.version} · ${llmText} · ${symText}`;
+    $("#backend-status-hint").textContent = `v${data.version} · ${llmText} · ${symText}` +
+      (data.access?.token_required ? (storedToken() ? " · access code set" : " · access code needed") : "");
+    SERVER = { access: data.access || {}, features: { ...SERVER.features, ...(data.features || {}) } };
+    FREE = data.free || null;
+    if (data.byok && data.byok.enabled === false) $("#aikey-toggle").style.display = "none";
+    renderFreeLeft();
+    applyFeatureFlags();
   } catch (err) {
     pill.classList.remove("connected");
     pill.classList.add("error");
@@ -1128,7 +1261,7 @@ setInterval(checkBackendHealth, 12000);
 const JOB_POLL_MS = 1500;
 const STAGE_LABELS = { queued: "Waiting for a previous design", starting: "Starting",
   "planning blocks": "Planning blocks", "searching KiCad library": "Searching KiCad library",
-  checking: "Checking", "writing schematic": "Writing schematic", done: "Done" };
+  checking: "Checking", "writing schematic": "Writing schematic", "laying out PCB": "Placing & routing PCB", done: "Done" };
 
 function stageLabel(stage) {
   stage = stage || "starting";
@@ -1142,25 +1275,34 @@ function flowForStage(stage) {
   let i = 0;
   if (/^designing netlist/.test(stage || "")) i = 1;
   else if (stage === "checking") i = 2;
-  else if (stage === "writing schematic") i = 3;
+  else if (stage === "writing schematic" || stage === "laying out PCB") i = 3;
   else if (stage === "done") i = 4;
   return STEPS.map((_, k) => k < i ? "done" : k === i ? "prog" : "pend");
 }
 
+// An Error carrying the server's error code (e.g. free_limit_reached, user_key_rejected) next to the message
+async function genError(res) {
+  let code = "";
+  try { const d = (await res.clone().json()).detail; code = (d && typeof d === "object" && d.code) || ""; } catch (e) {}
+  const err = new Error(await apiError(res));
+  err.code = code;
+  return err;
+}
+
 async function runGenerationJob(body, onProgress) {
-  const res = await fetch(API_BASE + "/api/generate-jobs", {
+  const res = await apiFetch("/api/generate-jobs", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: generateHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body)
   });
   if (res.status === 404 || res.status === 405) {  // older backend without the job API
-    const legacy = await fetch(API_BASE + "/api/generate-from-prompt", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    const legacy = await apiFetch("/api/generate-from-prompt", {
+      method: "POST", headers: generateHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body)
     });
-    if (!legacy.ok) throw new Error(await apiError(legacy));
+    if (!legacy.ok) throw await genError(legacy);
     return legacy.json();
   }
-  if (!res.ok) throw new Error(await apiError(res));
+  if (!res.ok) throw await genError(res);
   let job = await res.json();
   let misses = 0;
   while (true) {
@@ -1169,7 +1311,7 @@ async function runGenerationJob(body, onProgress) {
     if (job.status === "error") {
       const err = job.error || {};
       // Reuse apiError so job failures read exactly like the old endpoint's errors
-      throw new Error(await apiError(new Response(JSON.stringify({ detail: err.detail }), { status: err.status_code || 500 })));
+      throw await genError(new Response(JSON.stringify({ detail: err.detail }), { status: err.status_code || 500 }));
     }
     await new Promise(r => setTimeout(r, JOB_POLL_MS));
     try {
@@ -1211,7 +1353,9 @@ async function triggerGenerate() {
     const data = await runGenerationJob({
       user_prompt: promptVal,
       project_name: "circuitproof_generated",
-      max_repair_rounds: 5   // rounds take ~10-20 s now; the server's time budget still caps the total
+      max_repair_rounds: 5,  // rounds take ~10-20 s now; the server's time budget still caps the total
+      make_pcb: $("#make-pcb").checked,
+      pcb_options: pcbOptions()
     }, (stage, elapsed) => {
       btn.innerHTML = `<span>${escapeHtml(stageLabel(stage))} · ${Math.round(elapsed)}s <span class="dot">●</span></span>`;
       updateFlow(flowForStage(stage));
@@ -1223,6 +1367,10 @@ async function triggerGenerate() {
     currentDesign.findings = data.findings || [];
     currentDesign.schematicContent = data.schematic_content || "";
     currentDesign.reportContent = data.report_content || "";
+    currentDesign.erc = data.kicad_erc || null;  // KiCad's own electrical rules check of the written schematic
+    currentDesign.design = data.design || null;  // the exact design the backend verified (used for PCB layout)
+    currentDesign.reportFile = data.generated_report;
+    if (data.pcb) applyPcbResult(data.pcb, true);
 
     if (data.components && data.components.length > 0) {
       currentDesign.components = layoutComponentsGrid(data.components);
@@ -1250,9 +1398,14 @@ async function triggerGenerate() {
     $("#ty-rep-name").textContent = data.generated_report;
     const cnt = k => currentDesign.findings.filter(f => f.res === k).length;
     $("#ty-find-count").textContent = `${currentDesign.findings.length} findings: ${cnt("FAIL")} fail, ${cnt("WARNING")} warning, ${cnt("NE")} not evaluated, ${cnt("PASS")} pass`;
+    const erc = currentDesign.erc;
+    $("#ty-erc").textContent = erc ? `${erc.errors} errors, ${erc.warnings} warnings` : "not run (kicad-cli not found)";
+    $("#ty-erc").style.color = erc ? (erc.errors ? "var(--bad)" : "var(--ok)") : "var(--tx2)";
     $("#ty-title").textContent = data.status === "verified" ? "Schematic generated and accepted by the referee" : "Schematic generated: needs review";
     $("#ty-text").textContent = data.status === "verified"
-      ? `Nemotron's design passed every rule the referee could check (${data.repair_history.length} round(s)). Items marked NOT EVALUATED lack datasheet data.`
+      ? `Nemotron's design passed every rule the referee could check (${data.repair_history.length} round(s))` +
+        (erc && !erc.errors ? " and KiCad's electrical rules check found 0 errors." : ".") +
+        " Items marked NOT EVALUATED lack datasheet data."
       : "The referee still reports problems after the repair rounds. Check the Verification Center before using this design.";
     $("#thankyou-modal").classList.add("open");
 
@@ -1260,14 +1413,69 @@ async function triggerGenerate() {
     trackEvent("synthesis_success", { components: currentDesign.components.length });
 
   } catch (err) {
-    console.error("Synthesis error:", err);
+    console.error("Synthesis error:", err.message);
     showToast("Synthesis failed: " + err.message, "error");
     updateFlow(["pend", "pend", "pend", "pend", "pend"]);
+    if (KEY_ERROR_CODES.includes(err.code)) openKeyPanel(err.message.replace(/^HTTP \d+: /, ""));
   } finally {
     btn.disabled = false;
     btn.innerHTML = `<span>Generate Design →</span>`;
+    checkBackendHealth();  // refresh "free designs left"
   }
 }
+
+// "AI key" control: free tries left, or which personal key is in use
+const KEY_ERROR_CODES = ["free_limit_reached", "server_key_missing", "user_key_rejected", "bad_user_key",
+  "provider_not_allowed", "bad_model", "byok_disabled"];
+function renderFreeLeft() {
+  const el = $("#free-left");
+  el.classList.remove("free-out");
+  if (userKey()) {
+    el.textContent = `Using your ${LLM_PROVIDERS[userProvider()]} key`;
+  } else if (FREE && FREE.server_key === false && FREE.limited) {
+    el.textContent = "Add your own free AI key to generate";
+    el.classList.add("free-out");
+  } else if (FREE && FREE.limited && FREE.remaining != null) {
+    const n = Number(FREE.remaining) || 0;
+    el.textContent = n > 0 ? `${n} free design${n === 1 ? "" : "s"} left today`
+                           : "No free designs left today: add your own free key";
+    if (n === 0) el.classList.add("free-out");
+  } else {
+    el.textContent = "";
+  }
+}
+function openKeyPanel(message) {
+  const panel = $("#aikey-panel");
+  panel.hidden = false;
+  $("#aikey-toggle").setAttribute("aria-expanded", "true");
+  $("#aikey-provider").value = userProvider();
+  $("#aikey-input").value = userKey();
+  $("#aikey-msg").textContent = message || "";
+}
+$("#aikey-toggle").onclick = () => {
+  if ($("#aikey-panel").hidden) openKeyPanel();
+  else { $("#aikey-panel").hidden = true; $("#aikey-toggle").setAttribute("aria-expanded", "false"); }
+};
+$("#aikey-save").onclick = () => {
+  const provider = $("#aikey-provider").value in LLM_PROVIDERS ? $("#aikey-provider").value : "nvidia";
+  const key = $("#aikey-input").value.trim();
+  const msg = $("#aikey-msg");
+  if (!key) { msg.textContent = "Paste a key first."; return; }
+  if (!/^[A-Za-z0-9._-]{20,200}$/.test(key)) { msg.textContent = "That does not look like an API key (no spaces; copy the whole key)."; return; }
+  if (provider === "nvidia" && !key.startsWith("nvapi-")) { msg.textContent = key.startsWith("AIza") ? "That looks like a Google key: pick Google Gemini." : "NVIDIA keys start with nvapi-."; return; }
+  if (provider === "google" && key.startsWith("nvapi-")) { msg.textContent = "That looks like an NVIDIA key: pick NVIDIA."; return; }
+  lsSet(LLM_PROVIDER_STORE, provider);
+  lsSet(LLM_KEY_STORE, key);
+  msg.textContent = "Saved in this browser. Your next design uses this key.";
+  renderFreeLeft();
+};
+$("#aikey-clear").onclick = () => {
+  lsSet(LLM_KEY_STORE, "");
+  $("#aikey-input").value = "";
+  $("#aikey-msg").textContent = "Key removed from this browser.";
+  renderFreeLeft();
+};
+renderFreeLeft();
 
 $("#gen").onclick = triggerGenerate;
 $("#mobile-gen-btn").onclick = () => {
@@ -1324,6 +1532,150 @@ $("#dl-sch-btn").onclick = () => downloadFile(currentDesign.projectName + ".kica
 $("#dl-rep-btn").onclick = () => downloadFile(currentDesign.projectName + "_audit_report.md", currentDesign.reportContent || "CircuitProof Audit Report");
 $("#dl-cur-sch-btn").onclick = () => downloadFile(currentDesign.projectName + ".kicad_sch", currentDesign.schematicContent);
 $("#dl-cur-rep-btn").onclick = () => downloadFile(currentDesign.projectName + "_audit_report.md", currentDesign.reportContent);
+
+// Voltage of a supply net from its name (+3V3, 5V, VCC_1V8, GND -> 0), like the backend's rail_voltage()
+function railVoltage(name) {
+  const base = String(name).replace(/\/$/, "").split("/").pop();
+  if (/^[+-]?(GND|AGND|DGND|PGND|GNDA|GNDD|GNDPWR|VSS|0V)$/i.test(base)) return 0;
+  let m = /(?<![\d.])(\d+)V(\d+)(?!\d)/i.exec(base);
+  if (m) return parseFloat(`${m[1]}.${m[2]}`);
+  m = /(?<![\d.])(\d+(?:\.\d+)?)V(?![A-Za-z0-9])/i.exec(base);
+  return m ? parseFloat(m[1]) : null;
+}
+
+// -------------------------------------------------------------
+// PCB Layout
+// -------------------------------------------------------------
+let currentPcb = null;
+let pcbBlobUrl = null;
+
+function pcbOptions() {
+  const num = (id, d) => { const v = parseFloat($(id).value); return isFinite(v) ? v : d; };
+  return { track: num("#pcb-track", 0.25), clearance: num("#pcb-clr", 0.2), mounting_holes: $("#pcb-holes").checked };
+}
+
+function fileUrl(name) { return API_BASE + "/api/files/" + encodeURIComponent(name); }
+function downloadServerFile(name) {
+  const a = document.createElement("a");
+  a.href = fileUrl(name);
+  a.download = name;
+  a.click();
+}
+
+function applyPcbResult(pcb, fromGeneration = false) {
+  if (!pcb) return;
+  if (pcb.status === "error") {
+    currentPcb = null;
+    showToast("PCB layout failed: " + pcb.error, "error");
+    renderPcbView();
+    return;
+  }
+  currentPcb = pcb;
+  $("#art-pcb-row").style.display = "";
+  $("#art-fab-row").style.display = "";
+  $("#art-pcb-name").textContent = pcb.files.board;
+  $("#art-fab-name").textContent = pcb.files.fabrication_zip;
+  renderPcbView();
+  const st = pcb.stats;
+  showToast(`PCB: ${st.board_mm[0]} x ${st.board_mm[1]} mm, ${st.completion_pct}% routed, ${st.drc_violations} clearance errors`,
+            st.unrouted === 0 && st.drc_violations === 0 ? "success" : "info");
+  trackEvent("pcb_generated", { routed: st.completion_pct, fromGeneration });
+}
+
+function renderPcbView() {
+  const prev = $("#pcb-preview"), side = $("#pcb-side"), chips = $("#pcb-chips");
+  if (!currentPcb) {
+    chips.innerHTML = "";
+    return;
+  }
+  const p = currentPcb, st = p.stats;
+  if (pcbBlobUrl) URL.revokeObjectURL(pcbBlobUrl);
+  // shown through <img>: an SVG displayed as an image can never run script
+  pcbBlobUrl = URL.createObjectURL(new Blob([p.svg], { type: "image/svg+xml" }));
+  prev.innerHTML = `<img src="${pcbBlobUrl}" alt="Routed PCB preview" style="max-width:100%;max-height:100%;object-fit:contain">`;
+  const chip = (label, value, ok) => `<div class="chip"><span class="st ${ok === undefined ? 'NE' : ok ? 'PASS' : 'FAIL'}">${esc(label)}</span><b>${esc(value)}</b></div>`;
+  const kd = p.kicad_drc;
+  chips.innerHTML = [
+    chip("BOARD", `${st.board_mm[0]} × ${st.board_mm[1]} mm`),
+    chip("ROUTED", `${st.routed}/${st.connections}`, st.unrouted === 0),
+    chip("CLEARANCE", `${st.drc_violations} errors`, st.drc_violations === 0),
+    chip("KICAD DRC", kd ? `${kd.errors} errors` : "not run", kd ? kd.errors === 0 : undefined),
+    chip("VIAS", st.vias),
+    chip("COPPER", `${st.track_length_mm} mm`),
+  ].join("");
+  const fps = st.footprints;
+  side.innerHTML = `
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">
+      <button class="btn" data-dl="${esc(p.files.fabrication_zip)}">Fabrication zip (Gerbers, drill, BOM, CPL)</button>
+      <button class="btn-secondary" data-dl="${esc(p.files.board)}">KiCad board (.kicad_pcb)</button>
+      <button class="btn-secondary" data-dl="${esc(p.files.report)}">Layout report (.md)</button>
+      <button class="btn-secondary" data-dl="${esc(p.files.preview_svg)}">Preview (.svg)</button>
+    </div>
+    <dl class="kv">
+      <dt>Status</dt><dd>${p.status === "complete" ? '<span class="st PASS">FULLY ROUTED</span>' : '<span class="st WARNING">NEEDS REVIEW</span>'}</dd>
+      <dt>Footprints</dt><dd>${fps.library} KiCad library · ${fps.generated} from package name · ${fps.generic} generic</dd>
+      <dt>Rules</dt><dd>track ${p.rules.track} mm (power ${p.rules.power_track}), clearance ${p.rules.clearance} mm, via ${p.rules.via_size}/${p.rules.via_drill} mm</dd>
+      <dt>Gerbers by</dt><dd>${esc(p.gerber_writer)}</dd>
+      <dt>Time</dt><dd>${st.seconds} s, ${st.routing_passes} routing pass(es)</dd>
+    </dl>
+    ${p.unrouted.length ? `<h5 class="mut" style="margin:12px 0 6px;font-size:10px;letter-spacing:.08em">STILL TO ROUTE BY HAND</h5>
+      <ul style="margin:0;padding-left:18px">${p.unrouted.map(u => `<li><b>${esc(u.net)}</b>: ${u.missing_links} link(s)</li>`).join("")}</ul>` : ""}
+    ${p.notes.length ? `<h5 class="mut" style="margin:12px 0 6px;font-size:10px;letter-spacing:.08em">NOTES</h5>
+      <ul style="margin:0;padding-left:18px">${p.notes.slice(0, 12).map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+    <h5 class="mut" style="margin:12px 0 6px;font-size:10px;letter-spacing:.08em">PLACEMENT</h5>
+    <table><tr><th>Ref</th><th>Footprint</th><th>X</th><th>Y</th><th>Rot</th></tr>
+      ${p.placement.map(c => `<tr><td><b>${esc(c.ref)}</b></td><td class="mono" style="font-size:10px">${esc(c.footprint.split(":").pop())}${c.footprint_source === "generic" ? ' <span class="st WARNING">GENERIC</span>' : ""}</td><td>${c.x}</td><td>${c.y}</td><td>${c.rotation}</td></tr>`).join("")}
+    </table>
+    <p class="mut" style="margin-top:10px">Open the board in KiCad 8/9, press <b>B</b> to fill the GND pour and run the DRC before ordering.</p>`;
+  side.querySelectorAll("[data-dl]").forEach(b => b.onclick = () => downloadServerFile(b.dataset.dl));
+}
+
+async function runPcbFromDesign() {
+  if (!currentDesign.design) {
+    showToast("Generate a design first (or upload a .kicad_sch).", "error");
+    return;
+  }
+  const btn = $("#pcb-run");
+  btn.disabled = true;
+  btn.textContent = "Placing & routing...";
+  $("#pcb-preview").innerHTML = `<div class="empty">Placing parts and routing copper... <span class="dot">●</span></div>`;
+  try {
+    const res = await apiFetch("/api/pcb", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_name: currentDesign.projectName.replace(/_[0-9a-f]{8}$/, "") + "_board",
+                             design: currentDesign.design, options: pcbOptions() })
+    });
+    if (!res.ok) throw new Error(await apiError(res));
+    applyPcbResult(await res.json());
+  } catch (err) {
+    showToast("PCB layout failed: " + err.message, "error");
+    $("#pcb-preview").innerHTML = `<div class="empty" style="color:var(--bad)">${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Lay out current design →";
+  }
+}
+
+$("#pcb-run").onclick = runPcbFromDesign;
+$("#pcb-upload").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const form = new FormData();
+  form.append("file", file);
+  form.append("options", JSON.stringify(pcbOptions()));
+  $("#pcb-preview").innerHTML = `<div class="empty">Reading ${esc(file.name)}, placing and routing... <span class="dot">●</span></div>`;
+  try {
+    const res = await apiFetch("/api/pcb/from-schematic", { method: "POST", body: form });
+    if (!res.ok) throw new Error(await apiError(res));
+    applyPcbResult(await res.json());
+  } catch (err) {
+    showToast("PCB layout failed: " + err.message, "error");
+    $("#pcb-preview").innerHTML = `<div class="empty" style="color:var(--bad)">${esc(err.message)}</div>`;
+  }
+};
+$("#dl-pcb-btn").onclick = () => currentPcb && downloadServerFile(currentPcb.files.board);
+$("#dl-fab-btn").onclick = () => currentPcb && downloadServerFile(currentPcb.files.fabrication_zip);
 
 function downloadFile(filename, text) {
   const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
@@ -1396,7 +1748,7 @@ function renderCanvas() {
 
           if (showOptions.nets) {
             elements.push(`
-              <text x="${midX + 3}" y="${(y1 + y2) / 2 - 4}" font-size="8" fill="#1F6F4A" font-family="monospace">${netName}</text>
+              <text x="${midX + 3}" y="${(y1 + y2) / 2 - 4}" font-size="8" fill="#1F6F4A" font-family="monospace">${esc(netName)}</text>
             `);
           }
         }
@@ -1412,12 +1764,12 @@ function renderCanvas() {
     const hasFail = currentDesign.findings.some(f => (f.res === "FAIL" || f.res === "INC") && f.ref && f.ref.includes(c.reference));
 
     elements.push(`
-      <g data-ref="${c.reference}" style="cursor:pointer" role="img" aria-label="Component ${c.reference} (${c.part})">
+      <g data-ref="${esc(c.reference)}" style="cursor:pointer" role="img" aria-label="Component ${esc(c.reference)} (${esc(c.part)})">
         <rect x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}" 
               fill="#FFFDF0" stroke="${strokeColor}" stroke-width="${strokeW}" rx="3"/>
         ${hasFail ? `<rect x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}" fill="none" stroke="#DC2626" stroke-dasharray="4 3" stroke-width="1.5" rx="3"/>` : ''}
-        ${showOptions.refs ? `<text x="${c.x + 8}" y="${c.y + 16}" font-size="12" font-weight="700" font-family="monospace" fill="#111">${c.reference}</text>` : ''}
-        <text x="${c.x + 8}" y="${c.y + c.h - 8}" font-size="9" font-family="monospace" fill="#555">${c.part}</text>
+        ${showOptions.refs ? `<text x="${c.x + 8}" y="${c.y + 16}" font-size="12" font-weight="700" font-family="monospace" fill="#111">${esc(c.reference)}</text>` : ''}
+        <text x="${c.x + 8}" y="${c.y + c.h - 8}" font-size="9" font-family="monospace" fill="#555">${esc(String(c.part).slice(0, 22))}</text>
       </g>
     `);
   });
@@ -1508,18 +1860,18 @@ function renderInspector() {
   const linkedFindings = currentDesign.findings.filter(f => f.ref && f.ref.includes(comp.reference));
 
   el.innerHTML = `
-    <h4 style="margin:0 0 8px">${comp.reference} <span class="mut mono" style="font-size:11px">(${comp.part})</span></h4>
+    <h4 style="margin:0 0 8px">${esc(comp.reference)} <span class="mut mono" style="font-size:11px">(${esc(comp.part)})</span></h4>
     <dl class="kv">
-      <dt>Library ID</dt><dd>${comp.lib_id}</dd>
-      <dt>Category</dt><dd>${comp.category}</dd>
+      <dt>Library ID</dt><dd>${esc(comp.lib_id)}</dd>
+      <dt>Category</dt><dd>${esc(comp.category)}</dd>
       <dt>Coordinates</dt><dd>X: ${comp.x.toFixed(1)}, Y: ${comp.y.toFixed(1)}</dd>
       <dt>Dimensions</dt><dd>${comp.w} x ${comp.h} mm</dd>
-      <dt>Pins Listed</dt><dd>${(comp.pins || []).join(", ") || 'N/A'}</dd>
+      <dt>Pins Listed</dt><dd>${esc((comp.pins || []).join(", ") || 'N/A')}</dd>
     </dl>
     <h5 class="mut" style="margin:14px 0 6px;font-size:10px;letter-spacing:.08em">LINKED REFEREE FINDINGS</h5>
     ${linkedFindings.length ? linkedFindings.map(f => `
       <div style="margin-bottom:6px">
-        ${stBadge(f.res)} <span class="mono" style="font-size:11px">${f.rule}</span>
+        ${stBadge(f.res)} <span class="mono" style="font-size:11px">${esc(f.rule)}</span>
       </div>
     `).join("") : '<div class="mut mono" style="font-size:11px">No direct rule violations found.</div>'}
   `;
@@ -1546,11 +1898,11 @@ function renderBottomPanel() {
       <table>
         <tr><th>Ref</th><th>Part Description</th><th>Category</th><th>Library ID</th><th>Position (X,Y)</th></tr>
         ${currentDesign.components.map(c => `
-          <tr class="row ${selectedCompRef === c.reference ? 'sel' : ''}" data-ref="${c.reference}">
-            <td><b>${c.reference}</b></td>
-            <td>${c.part}</td>
-            <td>${c.category}</td>
-            <td>${c.lib_id}</td>
+          <tr class="row ${selectedCompRef === c.reference ? 'sel' : ''}" data-ref="${esc(c.reference)}">
+            <td><b>${esc(c.reference)}</b></td>
+            <td>${esc(c.part)}</td>
+            <td>${esc(c.category)}</td>
+            <td>${esc(c.lib_id)}</td>
             <td>(${c.x.toFixed(0)}, ${c.y.toFixed(0)})</td>
           </tr>
         `).join("")}
@@ -1562,28 +1914,30 @@ function renderBottomPanel() {
         <tr><th>Net Name</th><th>Connected Components &amp; Pins</th></tr>
         ${currentDesign.nets.map(n => `
           <tr>
-            <td><b style="color:var(--cyan)">${n.net}</b></td>
-            <td>${(n.connections || []).map(cn => `${cn[0]}:${cn[1]}`).join("  ↔  ")}</td>
+            <td><b style="color:var(--cyan)">${esc(n.net)}</b></td>
+            <td>${esc((n.connections || []).map(cn => `${cn[0]}:${cn[1]}`).join("  ↔  "))}</td>
           </tr>
         `).join("")}
       </table>
     `;
   } else if (bottomTab === "Power Rails") {
-    html = `
+    const rails = currentDesign.nets.map(n => ({ net: n.net, v: railVoltage(n.net), conns: n.connections || [] }))
+      .filter(r => r.v !== null).sort((a, b) => b.v - a.v);
+    html = rails.length ? `
       <table>
-        <tr><th>Rail Identifier</th><th>Nominal Voltage</th><th>Target Consumers</th></tr>
-        <tr><td><b style="color:var(--bad)">3V3</b></td><td>3.3 V DC</td><td>U1 (MCU), U2 (Sensor), U3 (Flash)</td></tr>
-        <tr><td><b style="color:var(--ok)">GND</b></td><td>0.0 V (Ground Return)</td><td>U1, U2, U3, Bypass Caps</td></tr>
-      </table>
-    `;
+        <tr><th>Rail</th><th>Nominal Voltage</th><th>Connected Parts (pins)</th></tr>
+        ${rails.map(r => `<tr><td><b style="color:var(${r.v === 0 ? '--ok' : '--bad'})">${esc(r.net)}</b></td>
+          <td>${r.v === 0 ? "0 V (ground return)" : r.v + " V DC"}</td>
+          <td>${esc([...new Set(r.conns.map(c => c[0]))].join(", "))} <span class="mut">(${r.conns.length} pins)</span></td></tr>`).join("")}
+      </table>` : `<div class="empty">No power or ground nets in this design.</div>`;
   } else if (bottomTab === "Findings") {
     html = renderFindingsTable();
   } else if (bottomTab === "Raw JSON") {
-    html = `<pre class="mono" style="margin:0;padding:12px;font-size:11px;color:var(--tx2)">${JSON.stringify({
+    html = `<pre class="mono" style="margin:0;padding:12px;font-size:11px;color:var(--tx2)">${esc(JSON.stringify({
       components: currentDesign.components,
       nets: currentDesign.nets,
       findings: currentDesign.findings
-    }, null, 2)}</pre>`;
+    }, null, 2))}</pre>`;
   }
 
   $("#bbody").innerHTML = html;
@@ -1600,9 +1954,9 @@ function renderFindingsTable() {
     <table>
       <tr><th>ID &amp; Rule</th><th>Severity</th><th>Components</th><th>Finding</th><th>Recommended Fix</th><th>Status</th></tr>
       ${currentDesign.findings.map(f => `
-        <tr class="row ${selectedFindingId === f.id ? 'sel' : ''}" data-fid="${f.id}">
-          <td><b>${f.id}</b> · ${f.rule}</td>
-          <td>${f.sev}</td>
+        <tr class="row ${selectedFindingId === f.id ? 'sel' : ''}" data-fid="${esc(f.id)}">
+          <td><b>${esc(f.id)}</b> · ${esc(f.rule)}</td>
+          <td>${esc(f.sev)}</td>
           <td>${escapeHtml(f.aff)}</td>
           <td>${escapeHtml(f.message)}</td>
           <td>${escapeHtml(f.fix)}</td>
@@ -1625,9 +1979,13 @@ function renderVerification() {
     return `<i style="background:var(--${col})"></i>`;
   }).join("");
 
+  const erc = currentDesign.erc;
+  const ercChip = `<div class="chip" title="KiCad's own electrical rules check of the written schematic">
+    <span class="st ${erc ? (erc.errors ? "FAIL" : "PASS") : "NE"}">KICAD ERC</span>
+    <b>${erc ? erc.errors : "–"}</b><span class="mut" style="font-size:11px">${erc ? (erc.errors === 1 ? "error" : "errors") : "not run yet"}</span></div>`;
   $("#chips").innerHTML = ["PASS", "FAIL", "WARNING", "INC", "MANUAL", "NE"].map(k => `
     <div class="chip">${stBadge(k)}<b>${count(k)}</b></div>
-  `).join("");
+  `).join("") + ercChip;
 
   $("#ftab").innerHTML = renderFindingsTable();
   $("#ftab").onclick = e => {
@@ -1648,14 +2006,14 @@ function renderFindingDetail() {
     return;
   }
   $("#fdet").innerHTML = `
-    <h4 style="margin:0 0 10px">${f.id} · ${f.rule}</h4>
+    <h4 style="margin:0 0 10px">${esc(f.id)} · ${esc(f.rule)}</h4>
     ${stBadge(f.res)}
     <dl class="kv" style="margin-top:12px">
       <dt>Finding</dt><dd>${escapeHtml(f.message)}</dd>
-      <dt>Severity</dt><dd>${f.sev}</dd>
-      <dt>Data Source</dt><dd>${f.data}</dd>
+      <dt>Severity</dt><dd>${esc(f.sev)}</dd>
+      <dt>Data Source</dt><dd>${esc(f.data)}</dd>
       <dt>Recommended Fix</dt><dd style="color:var(--cyan)">${escapeHtml(f.fix)}</dd>
-      <dt>Components Involved</dt><dd>${(f.ref || []).join(", ")}</dd>
+      <dt>Components Involved</dt><dd>${esc((f.ref || []).join(", "))}</dd>
     </dl>
   `;
 }
@@ -1729,10 +2087,10 @@ async function loadComponents(offset = 0) {
         <tr><th>Component ID</th><th>Category</th><th>Verified</th><th>Electrical Specifications (JSON)</th></tr>
         ${data.components.map(c => `
           <tr>
-            <td><b style="color:var(--cyan)">${c.component_id}</b></td>
-            <td>${c.category || 'N/A'}</td>
+            <td><b style="color:var(--cyan)">${esc(c.component_id)}</b></td>
+            <td>${esc(c.category || 'N/A')}</td>
             <td>${c.verified ? '<span class="st PASS">VERIFIED</span>' : '<span class="st NE">UNVERIFIED</span>'}</td>
-            <td style="font-size:10px;color:var(--tx2);max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${JSON.stringify(c.facts)}</td>
+            <td style="font-size:10px;color:var(--tx2);max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(JSON.stringify(c.facts))}</td>
           </tr>
         `).join("")}
       </table>
@@ -1742,7 +2100,7 @@ async function loadComponents(offset = 0) {
     $("#comp-next").onclick = () => loadComponents(compOffset + COMP_LIMIT);
 
   } catch (err) {
-    $("#comp-table-wrap").innerHTML = `<div class="empty" style="color:var(--bad)">Error fetching components: ${err.message}</div>`;
+    $("#comp-table-wrap").innerHTML = `<div class="empty" style="color:var(--bad)">Error fetching components: ${esc(err.message)}</div>`;
   }
 }
 
@@ -1778,15 +2136,15 @@ async function loadRecipes() {
     wrap.innerHTML = data.recipes.map(r => `
       <div class="card" style="margin-bottom:8px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-          <span class="st PASS">${r.interface_type || 'INTERFACE'}</span>
-          <span class="mono mut" style="font-size:11px">Recipe #${r.recipe_id}</span>
+          <span class="st PASS">${esc(r.interface_type || 'INTERFACE')}</span>
+          <span class="mono mut" style="font-size:11px">Recipe #${esc(r.recipe_id)}</span>
         </div>
-        <h4 style="margin:0 0 6px">${r.design_summary || 'Standard Connection Recipe'}</h4>
-        <pre class="mono" style="margin:0;padding:8px;background:var(--bg);border-radius:4px;font-size:11px;overflow:auto">${JSON.stringify(r.circuit, null, 2)}</pre>
+        <h4 style="margin:0 0 6px">${esc(r.design_summary || 'Standard Connection Recipe')}</h4>
+        <pre class="mono" style="margin:0;padding:8px;background:var(--bg);border-radius:4px;font-size:11px;overflow:auto">${esc(JSON.stringify(r.circuit, null, 2))}</pre>
       </div>
     `).join("");
   } catch (err) {
-    wrap.innerHTML = `<div class="empty" style="color:var(--bad)">Error loading recipes: ${err.message}</div>`;
+    wrap.innerHTML = `<div class="empty" style="color:var(--bad)">Error loading recipes: ${esc(err.message)}</div>`;
   }
 }
 
@@ -1808,10 +2166,10 @@ async function loadMistakes() {
         <tr><th>ID</th><th>Observed Violation</th><th>Engineering Fix</th><th>Count</th></tr>
         ${data.mistakes.map(m => `
           <tr>
-            <td>#${m.id}</td>
-            <td style="color:var(--bad)">${m.violation_text}</td>
-            <td style="color:var(--ok)">${m.fix_text}</td>
-            <td><b>${m.occurrence_count}</b></td>
+            <td>#${esc(m.id)}</td>
+            <td style="color:var(--bad)">${esc(m.violation_text)}</td>
+            <td style="color:var(--ok)">${esc(m.fix_text)}</td>
+            <td><b>${esc(m.occurrence_count)}</b></td>
           </tr>
         `).join("")}
       </table>
@@ -1886,7 +2244,7 @@ $("#run-scan-btn").onclick = async () => {
       <div class="card" style="margin-bottom:10px">
         <h4 style="margin:0 0 6px">Scan Complete</h4>
         <dl class="kv">
-          <dt>Directory</dt><dd>${data.scanned_directory}</dd>
+          <dt>Directory</dt><dd>${esc(data.scanned_directory)}</dd>
           <dt>Schematics Found</dt><dd>${data.schematic_files_found}</dd>
           <dt>Components Cataloged</dt><dd>${data.total_components_cataloged}</dd>
         </dl>
@@ -1895,7 +2253,7 @@ $("#run-scan-btn").onclick = async () => {
         <tr><th>Schematic Path</th><th>Components Parsed</th></tr>
         ${data.files.map(f => `
           <tr>
-            <td><b style="color:var(--cyan)">${f.path}</b></td>
+            <td><b style="color:var(--cyan)">${esc(f.path)}</b></td>
             <td>${f.components_extracted} parts</td>
           </tr>
         `).join("")}
@@ -1905,7 +2263,7 @@ $("#run-scan-btn").onclick = async () => {
     showToast(`Scan complete: ${data.total_components_cataloged} components cataloged`, "success");
     trackEvent("project_scan_executed", { schematics: data.schematic_files_found });
   } catch (err) {
-    wrap.innerHTML = `<div class="empty" style="color:var(--bad)">Scan failed: ${err.message}</div>`;
+    wrap.innerHTML = `<div class="empty" style="color:var(--bad)">Scan failed: ${esc(err.message)}</div>`;
     showToast("Scan error: " + err.message, "error");
   }
 };

@@ -1,0 +1,27 @@
+# Render Blueprint for CircuitProof: one free Docker web service, no credit card needed.
+# Render dashboard -> New -> Blueprint -> pick this GitHub repo -> it reads this file.
+# Free plan: 512 MB RAM, 0.1 CPU, sleeps after 15 minutes without visitors (about 1 minute to wake up).
+services:
+  - type: web
+    name: circuitproof
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeploy: true            # every push to GitHub redeploys the site
+    envVars:
+      - key: CP_PUBLIC          # public-site mode: listens on 0.0.0.0, rate limits on, admin pages off
+        value: "1"
+      - key: CP_OPEN_ACCESS     # no access code; free-try and rate limits still apply
+        value: "1"
+      - key: CP_TRUST_PROXY     # Render's proxy sets X-Forwarded-For; use it for per-visitor limits
+        value: "1"
+      - key: CP_PROXY_HOPS
+        value: "1"
+      - key: CP_LLM_PROVIDER
+        value: nvidia
+      - key: CP_LLM_MODEL
+        value: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+      - key: CP_LLM_API_KEY     # your NVIDIA key: Render asks for it when you create the Blueprint.
+        sync: false             # never written in this file or in GitHub

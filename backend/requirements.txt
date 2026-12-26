@@ -1,4 +1,5 @@
-fastapi>=0.110
+fastapi>=0.110,<1
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
-openai>=1.30
+openai>=1.30,<3
+numpy>=1.26

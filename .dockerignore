@@ -1,0 +1,21 @@
+.git
+.github
+deploy
+.env
+.env.*
+!.env.example
+**/__pycache__
+**/*.pyc
+.venv
+venv
+.claude
+.vscode
+.idea
+backend/exports/*
+!backend/exports/.gitkeep
+# Local runtime data: the image builds its own symbol index; never ship a local database or cache.
+backend/data/*.db
+backend/data/*.db-*
+backend/data/*.json
+backend/data/*.tmp
+CircuitProof_submission.zip

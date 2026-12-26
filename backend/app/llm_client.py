@@ -5,6 +5,8 @@ One OpenAI-compatible client for three ways of running Nemotron:
   CP_LLM_PROVIDER=ollama  (default, fully local)  base URL http://localhost:11434/v1
   CP_LLM_PROVIDER=nvidia  (NVIDIA API catalog)    base URL https://integrate.api.nvidia.com/v1
   CP_LLM_PROVIDER=custom  (e.g. Nebius)           set CP_LLM_BASE_URL yourself
+A visitor's own key (bring-your-own-key, see byok.py) gets its own LLMClient built with explicit arguments, so
+it never touches the environment or the shared server client.
 
 Required: CP_LLM_MODEL (the exact model id from your provider's catalog).
 For cloud providers: CP_LLM_API_KEY.
@@ -22,7 +24,20 @@ from timing import timed
 PRESET_URLS = {
     "ollama": "http://localhost:11434/v1",
     "nvidia": "https://integrate.api.nvidia.com/v1",
+    "google": "https://generativelanguage.googleapis.com/v1beta/openai/",
 }
+
+# Things that look like API keys: NVIDIA (nvapi-), OpenAI-style (sk-), Google (AIza...), bearer headers.
+KEY_PATTERN = re.compile(r"(?:nvapi-|sk-)[A-Za-z0-9_\-]{6,}|AIza[A-Za-z0-9_\-]{20,}|(?i:bearer\s+)[A-Za-z0-9._\-]{8,}")
+
+
+def redact_secrets(text, *secrets):
+    """Text with the given secrets and anything shaped like an API key replaced by <key>."""
+    text = str(text)
+    for secret in secrets:
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, "<key>")
+    return KEY_PATTERN.sub("<key>", text)
 
 
 MIN_CALL_S = 10      # don't start a model call with less time than this left in the budget
@@ -33,6 +48,10 @@ HEDGE_AFTER_S = float(os.getenv("CP_LLM_HEDGE_S", "35"))  # no answer by then: s
 
 class LLMError(RuntimeError):
     pass
+
+
+class LLMAuthError(LLMError):
+    """The provider rejected the API key or the account has no access to the model: retrying cannot help."""
 
 
 class LLMBudgetError(LLMError):
@@ -57,11 +76,22 @@ def _is_retryable(e):
 
 
 class LLMClient:
-    def __init__(self):
-        self.provider = os.getenv("CP_LLM_PROVIDER", "ollama").lower()
-        self.base_url = os.getenv("CP_LLM_BASE_URL") or PRESET_URLS.get(self.provider, "")
-        self.model = os.getenv("CP_LLM_MODEL", "")
-        self.api_key = os.getenv("CP_LLM_API_KEY") or ("ollama" if self.provider == "ollama" else "")
+    def __init__(self, provider=None, model=None, api_key=None):
+        """No arguments: the server's own client, configured from CP_LLM_* environment variables.
+        provider/model/api_key given: a client for one visitor's key (bring-your-own-key). Its base URL is the
+        fixed preset for that provider and nothing is read from CP_LLM_PROVIDER/BASE_URL/MODEL/API_KEY."""
+        if provider is None:
+            self.provider = os.getenv("CP_LLM_PROVIDER", "ollama").lower()
+            self.base_url = os.getenv("CP_LLM_BASE_URL") or PRESET_URLS.get(self.provider, "")
+            self.model = os.getenv("CP_LLM_MODEL", "")
+            self.api_key = os.getenv("CP_LLM_API_KEY") or ("ollama" if self.provider == "ollama" else "")
+            self.user_key = False
+        else:
+            self.provider = provider.lower()
+            self.base_url = PRESET_URLS.get(self.provider, "")
+            self.model = model or ""
+            self.api_key = api_key or ""
+            self.user_key = True
         # Per-call cap in seconds. A generation also has an overall budget (see planner), which can cut it shorter.
         self.timeout = float(os.getenv("CP_LLM_TIMEOUT", "90"))
         # Busy/overloaded responses (429, 5xx) and dropped connections are retried with a short, capped back-off.
@@ -74,6 +104,12 @@ class LLMClient:
         thinking = os.getenv("CP_LLM_THINKING", "").strip().lower()
         self.thinking_off = thinking in ("", "off", "false", "0", "no")
         self._client = None
+
+    def __repr__(self):  # never show the key in a traceback or debug print
+        return f"LLMClient(provider={self.provider!r}, model={self.model!r}, user_key={self.user_key})"
+
+    def redact(self, text):
+        return redact_secrets(text, self.api_key)
 
     def info(self):
         local = self.provider == "ollama" or "localhost" in self.base_url or "127.0.0.1" in self.base_url
@@ -147,7 +183,9 @@ class LLMClient:
         client = self._openai()
         if self.system_prefix and messages and messages[0]["role"] == "system":
             messages = [{"role": "system", "content": self.system_prefix + "\n" + messages[0]["content"]}] + messages[1:]
-        extra = {"chat_template_kwargs": {"enable_thinking": False}} if self.thinking_off else None
+        # The thinking switch is a Nemotron / vLLM chat-template option; other providers reject unknown fields.
+        nemotron_style = "nemotron" in self.model.lower() or self.provider in ("nvidia", "ollama")
+        extra = {"chat_template_kwargs": {"enable_thinking": False}} if self.thinking_off and nemotron_style else None
         attempt, timed_out_before, waited = 0, False, 0.0
         while True:
             limit = min(self.timeout, timeout or self.timeout)
@@ -160,7 +198,7 @@ class LLMClient:
                                            temperature=temperature, max_tokens=max_tokens, extra_body=extra)
                 break
             except Exception as e:
-                text = str(e)
+                text = self.redact(e)  # provider errors can echo (part of) the key
                 if _is_timeout(e):
                     out_of_budget = deadline is not None and deadline - time.monotonic() < MIN_CALL_S
                     if not out_of_budget and not timed_out_before:  # independent of the busy (503) retries
@@ -181,6 +219,10 @@ class LLMClient:
                 if "ResourceExhausted" in text or "503" in text or "429" in text:
                     raise LLMError(f"{self.provider} is busy or rate-limited right now (tried {attempt + 1} times). "
                                    f"Wait a few minutes and retry. Details: {text}") from e
+                if _status(e) in (401, 403) or re.search(r"api[ _-]?key|authenticat|authoriz", text, re.I):
+                    raise LLMAuthError(f"{self.provider} rejected the API key or this account has no access to "
+                                       f"model '{self.model}' (HTTP {_status(e) or '?'}). Check the key and the "
+                                       f"model id. Details: {text}") from e
                 raise LLMError(f"{self.provider} request to {self.base_url} failed: {text}") from e
         content = (resp.choices[0].message.content or "").strip()
         if not content:

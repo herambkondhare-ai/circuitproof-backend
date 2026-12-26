@@ -84,7 +84,36 @@ def main():
     path = ReportExporter(tmp).generate("selftest", f_bug, design=buggy)
     text = open(path, encoding="utf-8").read()
     check("Verdict: FAIL" in text and "seed data" in text, "report states verdict and data provenance")
+    pcb_checks(tmp)
     print(f"\nAll {passed} checks passed. Example report: {path}")
+
+
+def pcb_checks(tmp):
+    """Footprints, geometry and a full board from the bundled STM32 + OLED example."""
+    import zipfile
+    from footprints import generate
+    from pcb_geometry import Capsule, Rect, distance
+    from pcb_service import make_board, netlist_from_schematic
+
+    qfp = generate("Package_QFP:LQFP-48_7x7mm_P0.5mm")
+    check(len(qfp.pads) == 48 and qfp.pads[0].x < 0 and qfp.pads[12].y > 0, "LQFP-48 drawn from its name, pin 1 top-left")
+    check(len(generate("Package_SO:SOIC-8_3.9x4.9mm_P1.27mm").pads) == 8, "SOIC-8 drawn from its name")
+    check(abs(distance(Rect(0, 0, 1, 1), Capsule(3, -5, 3, 5, 0.5)) - 1.5) < 1e-9, "exact pad-to-track distance")
+
+    example = Path(__file__).resolve().parents[2] / "examples" / "01_stm32_oled" / "schematic.kicad_sch"
+    if not example.is_file():
+        print("  --  PCB board test skipped (examples/ not found)")
+        return
+    netlist = netlist_from_schematic(str(example), use_kicad_cli=False)
+    res = make_board(netlist, "selftest_board", tmp)
+    st = res["stats"]
+    check(st["drc_violations"] == 0, "routed board has no clearance violations")
+    check(st["completion_pct"] >= 90, f"board routes ({st['completion_pct']}% of connections)")
+    board = open(os.path.join(tmp, res["files"]["board"]), encoding="utf-8").read()
+    check(board.startswith("(kicad_pcb") and "(segment" in board and "Edge.Cuts" in board, ".kicad_pcb written")
+    names = zipfile.ZipFile(os.path.join(tmp, res["files"]["fabrication_zip"])).namelist()
+    check(any(n.endswith(".gtl") for n in names) and "bom.csv" in names and "cpl.csv" in names,
+          "fabrication zip has Gerbers, BOM and pick-and-place")
 
 
 if __name__ == "__main__":

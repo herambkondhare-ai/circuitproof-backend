@@ -12,6 +12,8 @@ import re
 from dataclasses import asdict, dataclass, field
 
 from design import is_ground_net, rail_voltage
+from readiness_rules import all_rules as readiness_rules
+from design_rules import all_rules as design_rules
 
 PASS, FAIL, WARN, UNVERIFIED = "PASS", "FAIL", "WARN", "UNVERIFIED"
 STATUS_ORDER = {FAIL: 0, WARN: 1, UNVERIFIED: 2, PASS: 3}
@@ -77,7 +79,8 @@ class CircuitReferee:
         self.store = store
 
     # ------------------------------------------------------------ entry point
-    def audit(self, design, unconnected_pins=(), extra_warnings=(), log_mistakes=True, symbol_pins=None):
+    def audit(self, design, unconnected_pins=(), extra_warnings=(), log_mistakes=True, symbol_pins=None,
+              prompt=None):
         ctx = self._context(design)
         ctx["symbol_pins"] = symbol_pins or {}
         findings = []
@@ -88,6 +91,8 @@ class CircuitReferee:
         findings += self._rule_decoupling(design, ctx)
         findings += self._rule_i2c(design, ctx)
         findings += self._rule_bus_clock(design, ctx)
+        findings += readiness_rules(design, ctx["comp_pins"], ctx["symbol_pins"], ctx["rails"], prompt, Finding)
+        findings += design_rules(design, ctx["comp_pins"], ctx["symbol_pins"], ctx["rails"], prompt, Finding)
         findings += [Finding("generator", WARN, w) for w in extra_warnings]
         findings.sort(key=lambda f: STATUS_ORDER[f.status])
         if log_mistakes:

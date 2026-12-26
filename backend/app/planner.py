@@ -19,7 +19,7 @@ from collections import OrderedDict
 
 from design import Component, DesignError, Net, is_ground_net, parse_design, rail_voltage
 from generator import MAIN_POWER_OUT, SchematicSynthesizer, SynthesisError
-from llm_client import LLMBudgetError, LLMError, extract_json
+from llm_client import LLMAuthError, LLMBudgetError, LLMError, extract_json
 from timing import set_stage, timed
 
 # Overall time budget for one generation (seconds). Between repair rounds, if it is used up, the planner
@@ -1493,6 +1493,7 @@ class DesignPlanner:
         notes += self._complete_signals(design, nets)
         notes += self._add_requested_crystal(design, nets, gnd_name)
         notes += self._tidy_passives(design, nets, gnd_name)
+        notes += self._board_readiness(design, nets, gnd_name)
 
         # decoupling: one 100nF per physical supply pin per rail
         if self.synth.lib.has("Device:C"):
@@ -1521,6 +1522,188 @@ class DesignPlanner:
                     net.connections.append([ref, "1"])
                     nets[gnd_name].connections.append([ref, "2"])
                     notes.append(f"Added {ref} 100nF decoupling {net.net} -> {gnd_name}")
+        notes += self._finish_board(design, nets, gnd_name)
+        return notes
+
+    def _finish_board(self, design, nets, gnd_name):
+        """Turn a schematic that passes ERC into a board that can be built, powered and programmed:
+        - linear regulator without a >=1 uF capacitor on its input / output -> 10uF to GND
+        - MCU with no way to load firmware (free pins only) -> SWD header (STM32, RP2040) or UART header (ESP32)
+        - rail that powers chips but has no source on the board -> 2-pin power input connector
+        Every addition is listed in the repair history."""
+        import readiness_rules as rr
+        from design_rules import parse_farads
+        notes = []
+        refs = {c.reference for c in design.components}
+        conn2, conn4 = "Connector_Generic:Conn_01x02", "Connector_Generic:Conn_01x04"
+
+        def next_ref(prefix):
+            i = 1
+            while f"{prefix}{i}" in refs:
+                i += 1
+            refs.add(f"{prefix}{i}")
+            return f"{prefix}{i}"
+
+        def board():
+            comp_pins = {c.reference: {} for c in design.components}
+            for n in design.nets:
+                for ref, pin in n.connections:
+                    comp_pins.setdefault(ref, {})[pin] = n.net
+            return rr.Board(design, comp_pins, self.synth.symbol_pins(design.generator_inputs()[0]), design.rails)
+
+        def net(name):
+            if name not in nets:
+                nets[name] = next((n for n in design.nets if n.net == name), None) or Net(net=name, connections=[])
+                if nets[name] not in design.nets:
+                    design.nets.append(nets[name])
+            return nets[name]
+
+        # 1. regulator bulk capacitors
+        if self.synth.lib.has("Device:C"):
+            for c in list(design.components):
+                lib, _, name = c.lib_id.partition(":")
+                if not lib.startswith("Regulator_Linear"):
+                    continue
+                b = board()
+                for p in self.synth.lib.get(c.lib_id)["pins"]:
+                    pname = rr._clean(p["name"])
+                    side = ("input" if re.match(r"^(VI|VIN|IN|INPUT)$", pname) else
+                            "output" if re.match(r"^(VO|VOUT|OUT|OUTPUT)$", pname) or p.get("type") == "power_out"
+                            else None)
+                    rail = b.net_of(c.reference, p["name"]) or b.net_of(c.reference, p["number"])
+                    if side is None or not rail or is_ground_net(rail):
+                        continue
+                    bulk = 0.0
+                    for ref, _ in net(rail).connections:
+                        comp = design.component(ref)
+                        if comp and ref_prefix(ref) == "C" and any(r == ref for r, _ in net(gnd_name).connections):
+                            bulk = max(bulk, parse_farads(comp.value) or 0)
+                    if bulk >= 1e-6:
+                        continue
+                    cref = next_ref("C")
+                    design.components.append(Component(reference=cref, lib_id="Device:C", value="10uF", block="power"))
+                    net(rail).connections.append([cref, "1"])
+                    net(gnd_name).connections.append([cref, "2"])
+                    notes.append(f"Added {cref} 10uF on {c.reference} {side} '{rail}' (regulator stability)")
+
+        class _F:  # minimal finding object for running the referee's rules here
+            def __init__(self, rule, status, message, refs=(), fix=""):
+                self.rule, self.status, self.message, self.refs = rule, status, message, list(refs)
+
+        # 2. programming header, only on pins that are still free
+        headers = {"STM32": ("SWD", [("PA13", "SWDIO"), ("PA14", "SWCLK")], True),
+                   "RP2040": ("SWD", [("SWDIO", "SWDIO"), ("SWCLK", "SWCLK")], True),
+                   "ESP32": ("UART", [("TXD0", "U0TXD"), ("RXD0", "U0RXD"), ("IO0", "BOOT_IO0")], False)}
+        if self.synth.lib.has(conn4):
+            for c in list(design.components):
+                fam = rr.family(c)
+                if not rr.is_mcu(c) or rr.is_dev_board(c) or fam not in headers:
+                    continue
+                b = board()
+                if any(f.status == rr.PASS and c.reference in f.refs for f in rr.rule_programming(b, _F)):
+                    continue
+                label, wanted, with_supply = headers[fam]
+                by_alias = {}
+                for p in self.synth.lib.get(c.lib_id)["pins"]:
+                    for a in rr._aliases(p["name"]):
+                        by_alias.setdefault(a, p["name"])
+                pins = [(by_alias.get(rr._clean(want)), netname) for want, netname in wanted]
+                if not all(p for p, _ in pins) or any(b.net_of(c.reference, p) for p, _ in pins):
+                    continue  # pins missing or already used for something else: leave it to the referee
+                supply = next((n for n in (b.net_of(c.reference, p["name"]) for p in self.synth.lib.get(c.lib_id)["pins"]
+                                           if SUPPLY_PIN.match(p["name"]) or rr._clean(p["name"]) == "3V3")
+                               if n and (rail_voltage(n, design.rails) or 0) > 0), None)
+                jref = next_ref("J")
+                design.components.append(Component(reference=jref, lib_id=conn4, value=f"{label}", block="mcu"))
+                slot = 1
+                if with_supply and supply:
+                    net(supply).connections.append([jref, "1"])
+                    slot = 2
+                for pin, netname in pins:
+                    net(f"{c.reference}_{netname}").connections += [[c.reference, pin], [jref, str(slot)]]
+                    slot += 1
+                net(gnd_name).connections.append([jref, str(slot)])  # any pin left over gets a no-connect mark
+                notes.append(f"Added {jref} {label} programming header for {c.reference} "
+                             f"({', '.join(p for p, _ in pins)})")
+
+        # 3. power input for rails nothing on the board supplies
+        if self.synth.lib.has(conn2):
+            for f in rr.rule_power_source(board(), _F):
+                m = re.match(r"Rail '([^']+)' powers .* nothing on the board supplies it", f.message)
+                if f.status != rr.WARN or not m:
+                    continue
+                rail = m.group(1)
+                jref = next_ref("J")
+                design.components.append(Component(reference=jref, lib_id=conn2, value=f"PWR_IN {rail}", block="power"))
+                net(rail).connections.append([jref, "1"])
+                net(gnd_name).connections.append([jref, "2"])
+                notes.append(f"Added {jref} power input connector for '{rail}' (nothing on the board supplied it)")
+        return notes
+
+    def _board_readiness(self, design, nets, gnd_name):
+        """Fix the two start-up mistakes that have one obvious answer (the referee checks the rest):
+        - STM32 BOOT0 left floating           -> 10k to GND (boot from flash)
+        - ESP32 EN / CHIP_PU with no pull-up  -> 10k to the ESP32's supply rail + 100nF to GND (RC reset)"""
+        from readiness_rules import Board, family, is_mcu, _clean, _aliases, _is_boot0
+        notes = []
+        if not (self.synth.lib.has("Device:R") and self.synth.lib.has("Device:C")):
+            return notes
+        refs = {c.reference for c in design.components}
+
+        def next_ref(prefix):
+            i = 1
+            while f"{prefix}{i}" in refs:
+                i += 1
+            refs.add(f"{prefix}{i}")
+            return f"{prefix}{i}"
+
+        def comp_pins():
+            out = {c.reference: {} for c in design.components}
+            for n in design.nets:
+                for ref, pin in n.connections:
+                    out.setdefault(ref, {})[pin] = n.net
+            return out
+
+        def net_for(ref, pin, name):
+            """The net on this pin, creating a dedicated one if the pin is open."""
+            board = Board(design, comp_pins(), self.synth.symbol_pins(design.generator_inputs()[0]), design.rails)
+            net = board.net_of(ref, pin)
+            if net:
+                return nets.get(net) or next(n for n in design.nets if n.net == net)
+            n = Net(net=name, connections=[[ref, pin]])
+            design.nets.append(n)
+            nets[name] = n
+            return n
+
+        for c in list(design.components):
+            if not is_mcu(c):
+                continue
+            pins = [p["name"] for p in self.synth.lib.get(c.lib_id)["pins"]]
+            board = Board(design, comp_pins(), self.synth.symbol_pins(design.generator_inputs()[0]), design.rails)
+            supply = next((n for n in (board.net_of(c.reference, p) for p in pins
+                                       if SUPPLY_PIN.match(p) or _clean(p) == "3V3")
+                           if n and (rail_voltage(n, design.rails) or 0) > 0), None)
+            for pin in pins:
+                clean = _clean(pin)
+                net = board.net_of(c.reference, pin)
+                if _is_boot0(_aliases(pin)) and not (net and (is_ground_net(net) or board.pulled_down(net)
+                                                       or board.pulled_up(net))):
+                    n = net_for(c.reference, pin, f"{c.reference}_BOOT0")
+                    r = next_ref("R")
+                    design.components.append(Component(reference=r, lib_id="Device:R", value="10k", block="mcu"))
+                    n.connections.append([r, "1"])
+                    nets[gnd_name].connections.append([r, "2"])
+                    notes.append(f"Added {r} 10k pull-down on {c.reference}.BOOT0 (boot from flash)")
+                elif (family(c) == "ESP32" and clean in ("EN", "CHIP_EN", "CHIP_PU") and supply
+                      and not (net and (is_ground_net(net) or board.pulled_up(net)))):
+                    n = net_for(c.reference, pin, f"{c.reference}_EN")
+                    r, cap = next_ref("R"), next_ref("C")
+                    design.components.append(Component(reference=r, lib_id="Device:R", value="10k", block="mcu"))
+                    design.components.append(Component(reference=cap, lib_id="Device:C", value="100nF", block="mcu"))
+                    n.connections += [[r, "1"], [cap, "1"]]
+                    nets[supply].connections.append([r, "2"])
+                    nets[gnd_name].connections.append([cap, "2"])
+                    notes.append(f"Added {r} 10k pull-up and {cap} 100nF on {c.reference}.{pin} (reliable start-up)")
         return notes
 
     def open_power_pins(self, design):
@@ -1580,6 +1763,8 @@ class DesignPlanner:
                 print(f"[timing] budget used up during round {round_no}: {e}", flush=True)
                 out_of_time = True
                 break
+            except LLMAuthError:
+                raise  # a rejected key or model id: asking again only wastes the budget
             except LLMError as e:
                 if last_good is None:
                     # No design yet: while the budget allows, ask again (the next round) instead of failing the job.
@@ -1612,7 +1797,8 @@ class DesignPlanner:
                 comps, nets = design.generator_inputs()
                 findings = self.referee.audit(design, log_mistakes=False,
                                               unconnected_pins=self.synth.unconnected_pins(comps, nets),
-                                              symbol_pins=self.synth.symbol_pins(comps))
+                                              symbol_pins=self.synth.symbol_pins(comps),
+                                              prompt=getattr(self, "_prompt", None))
                 fails = [f for f in findings if f.status == FAIL]
                 # KiCad's ERC must pass too: open power inputs first (cheap), then the real ERC on a draft schematic.
                 erc_errors = self.open_power_pins(design) + self.open_passive_pins(design)

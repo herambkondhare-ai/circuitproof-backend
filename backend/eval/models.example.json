@@ -1,0 +1,12 @@
+[
+  {"name": "nemotron-nano", "provider": "nvidia", "base_url": "https://integrate.api.nvidia.com/v1",
+   "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "api_key_env": "CP_LLM_API_KEY"},
+  {"name": "claude-sonnet", "provider": "anthropic", "base_url": "https://api.anthropic.com/v1/",
+   "model": "claude-sonnet-5-5", "api_key_env": "ANTHROPIC_API_KEY"},
+  {"name": "openai", "provider": "openai", "base_url": "https://api.openai.com/v1",
+   "model": "<model id from platform.openai.com>", "api_key_env": "OPENAI_API_KEY"},
+  {"name": "gemini", "provider": "google", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+   "model": "<model id from ai.google.dev>", "api_key_env": "GEMINI_API_KEY"},
+  {"name": "local-ollama", "provider": "ollama", "base_url": "http://localhost:11434/v1",
+   "model": "<ollama model tag>", "api_key_env": ""}
+]

@@ -1,6 +1,6 @@
 # CircuitProof
 
-**Describe a circuit in plain English, get a verified KiCad schematic.**
+**Describe a circuit in plain English, get a verified KiCad schematic and a routed PCB.**
 
 CircuitProof turns a request like *"ESP32 with an MPU-6050 IMU on I2C and a status LED, powered from 5 V via an
 AMS1117-3.3"* into a native KiCad schematic (`.kicad_sch`) plus an audit report. NVIDIA Nemotron proposes the
@@ -17,7 +17,46 @@ prompt ─▶ part planning + search of all ~21,700 installed KiCad symbols
                                       │ accepted
                                       ▼
                      .kicad_sch  +  audit report (.md)  +  KiCad ERC result
+                                      │
+                                      ▼
+   footprints ─▶ placement ─▶ 2-layer routing (A*, rip-up & reroute) ─▶ exact clearance check
+                                      │
+                                      ▼
+            .kicad_pcb  +  Gerbers / drill / BOM / pick-and-place zip  +  PCB report
 ```
+
+## Automatic PCB layout
+
+Tick **"Also place & route the PCB"** in the studio (or call `POST /api/pcb`, or upload any single-sheet
+`.kicad_sch` on the **PCB Layout** page) and CircuitProof turns the verified netlist into a board:
+
+- **Footprints**: the part's own KiCad footprint, loaded from the installed KiCad libraries; when a library is not
+  installed, the footprint is drawn from its KiCad name (`R_0805_2012Metric`, `SOIC-8_3.9x4.9mm_P1.27mm`,
+  `LQFP-48_7x7mm_P0.5mm`, `QFN-32-1EP_5x5mm_P0.5mm`, `SOT-23-5`, `SOT-223`, pin headers ...). Anything else gets a
+  clearly flagged generic placeholder.
+- **Placement**: the busiest IC in the middle; connectors and antenna modules flush with the board edge, plug or
+  antenna facing out, with the antenna keep-out kept free of copper and parts (written to the board as a rule area);
+  each decoupling capacitor next to its own supply pin (median 2.2 mm) and each crystal next to its oscillator pins;
+  four M3 mounting holes on every board.
+- **Routing**: a 2-layer grid maze router (8 directions, vias, fine-pitch pin escape on both sides of the pad
+  row) that rips up and reroutes blocking nets; supply tracks are widened to 0.5 mm wherever there is room.
+- **Checking**: every pad, track, via, hole and the board edge is checked on exact geometry; anything that would
+  break clearance is removed and reported as unrouted, so the board file is DRC-clean by construction. When
+  `kicad-cli` is installed, KiCad's own DRC runs on the result too.
+- **Output**: a KiCad 8/9 `.kicad_pcb` (with a GND pour on the bottom layer: press **B** in KiCad to fill it),
+  an SVG preview, a report, and a fabrication zip with Gerbers, Excellon drill files, `bom.csv` and `cpl.csv` in
+  JLCPCB format.
+
+On the 21 real designs in the repo, all 21 boards route 100% (610 of 610 connections) with 0 clearance
+violations, in 1.3 s on average (`backend/app/pcb_bench.py`; results in `backend/app/pcb_bench_results.md`).
+Default rules: 0.25 mm tracks, 0.2 mm clearance, 0.6/0.3 mm vias.
+
+## Running it for other people
+
+Locally CircuitProof only listens on `127.0.0.1`. **[DEPLOY.md](DEPLOY.md)** covers a 2-minute public link from
+your laptop, LAN sharing, Docker, and a public site on **Azure for Students** (about $0–5 a month, deployed
+automatically from GitHub). On a public site each visitor gets a few free designs a day on the server's key and can
+then add their own free NVIDIA or Google Gemini key in the studio; keys stay in the visitor's browser.
 
 ## Examples
 
@@ -155,7 +194,11 @@ Measured on this codebase with `nemotron-3-nano-omni-30b-a3b-reasoning` (thinkin
 | POST | `/api/audit` | audit an uploaded `.kicad_sch` (needs `kicad-cli`) |
 | GET | `/api/symbols/search?q=` | search all installed KiCad symbols |
 | GET | `/api/components`, `/api/components/{id}`, `/api/parts` | parts with electrical facts |
-| GET | `/api/schematic/{file}`, `/api/report/{file}`, `/api/files/{file}` | generated files |
+| POST | `/api/pcb` | place and route a board for a design (`{"design": …, "options": {"track": 0.25, …}}`) |
+| POST | `/api/pcb/from-schematic` | upload a `.kicad_sch`, get a routed board |
+| GET | `/api/schematic/{file}`, `/api/report/{file}`, `/api/files/{file}` | generated files (`.kicad_sch`, `.kicad_pcb`, `.zip`, `.svg`, `.md`) |
+
+In public mode, generation endpoints need the header `X-CP-Token: <CP_ACCESS_TOKEN>`.
 
 Errors: 422 design problem (details in the body), 502 model request failed, 503 KiCad libraries or `kicad-cli`
 missing, 504 no valid design within the time budget.
@@ -169,9 +212,36 @@ missing, 504 no valid design within the time budget.
 - **SPI:** the declared clock is within each device's limit.
 - **Connectivity:** nets that reach only one pin.
 - **Part data:** ICs without facts in the knowledge store are listed as NOT EVALUATED.
+- **Boot pins:** an STM32 `BOOT0` must be pulled to GND (a floating one is a FAIL and is fixed automatically
+  with a 10k pull-down).
+- **Reset / enable:** reset pins must not be held at GND; an ESP32 `EN` needs a pull-up (added automatically:
+  10k + 100nF); a reset pin left on the chip's internal pull-up is a WARNING.
+- **Programming access:** an MCU's SWD, UART, ISP or USB programming pins must reach a connector or USB-UART chip,
+  otherwise firmware cannot be loaded (WARNING).
+- **Power source:** every rail that powers a chip must be driven by a regulator, connector or battery on the
+  board, not just a power flag (WARNING).
+- **Prompt coverage:** every part number and feature named in the request (crystal, LED, button, USB-C ...)
+  must appear in the design (WARNING).
+- **Crystal:** both terminals on the MCU's oscillator pins, each with a 5–33 pF load capacitor to GND.
+- **Regulator capacitors:** a capacitor on a linear regulator's input and output (at least 1 µF on an LDO output).
+- **LED resistor:** every LED has a series resistor (100 Ω–10 kΩ at 3.3–5 V).
+- **USB-C:** 5.1k from CC1 and CC2 to GND for a power sink; D+/D− pins of each pair tied together.
+- **Op-amp feedback:** output connected back to the inverting input (otherwise it works as a comparator).
+- **MOSFET:** gate pull-down on an N-MOSFET driven from a GPIO; a flyback diode across inductive loads.
+
+Before a design is checked, CircuitProof also **completes the board** so it can actually be built and programmed:
+a 10k pull-down on STM32 `BOOT0`, a 10k + 100nF reset network on ESP32 `EN`, 10 µF capacitors on regulator input
+and output, an SWD header (STM32, RP2040) or UART header with `IO0` (ESP32) on free programming pins, and a 2-pin
+power input connector for any rail nothing on the board supplies. Every addition is listed in the repair history.
 
 On top of the rules, a design is only accepted when KiCad's ERC reports no errors and every resistor, capacitor,
 LED and crystal is connected at both ends.
+
+## Choosing a model
+
+`backend/eval/` runs the same 24 test prompts on every model you list and writes a comparison table
+(`backend/eval/results/summary.md`): checks passed, designs accepted, repair rounds, time and errors per model.
+See **[backend/eval/README.md](backend/eval/README.md)** for the exact commands.
 
 ## Limitations
 
@@ -186,16 +256,22 @@ LED and crystal is connected at both ends.
   raise `CP_GEN_BUDGET_S`.
 - **Few parts have datasheet facts.** Supply ranges exist for 13 common parts, all unverified seed values in
   `backend/app/load_components.py`; voltage rules for other parts report NOT EVALUATED.
-- **The rule set is focused.** There are no checks yet for crystal load capacitance values, reset circuits,
-  MOSFET gate drive, current or power ratings, analog signal levels, USB data lines or ESD protection.
+- **The rule set is focused.** There are no checks yet for current or power ratings, analog signal levels,
+  thermal limits or ESD protection, and value checks (capacitors, resistors) are rules of thumb, not datasheets.
 - **Automatic fixes are rules of thumb** (for example, a regulator without an input rail gets +5 V). Each one is
   listed in the report's repair history so it can be reviewed.
 - One A4 sheet per design, parts connected by net labels, one generation at a time, and jobs kept in memory only.
+- **The PCB is a strong first draft, not a finished board.** Parts are placed on the top side only, 2 layers, no
+  length matching, impedance control, thermal or EMC rules; an unfamiliar package without an installed KiCad
+  footprint becomes a generic placeholder. Review placement (connectors, antenna keep-outs, mounting) in KiCad
+  before ordering.
 
 ## Project structure
 
 ```
 ├── run.py                       one-command launcher (API + studio on :8000)
+├── DEPLOY.md                    sharing it safely: public mode, tunnel, Docker
+├── Dockerfile, docker-compose.yml, .env.example
 ├── examples/                    generated designs: schematic, SVG picture, report, prompt
 ├── frontend/
 │   ├── index.html               web studio (served by the backend)
@@ -204,11 +280,21 @@ LED and crystal is connected at both ends.
     ├── requirements.txt
     ├── app/
     │   ├── main.py              FastAPI app: API, background generation jobs, serves the studio
+    │   ├── settings.py          environment / .env settings, local vs public mode
+    │   ├── security.py          access code, rate limits, upload caps, file clean-up
+    │   ├── pcb.py               PCB placement, router, DRC, .kicad_pcb writer, SVG preview
+    │   ├── pcb_geometry.py      exact copper geometry and spatial index
+    │   ├── footprints.py        KiCad footprint libraries + footprints drawn from package names
+    │   ├── fabrication.py       Gerbers, drill, BOM, pick-and-place, fabrication zip
+    │   ├── pcb_service.py       design / schematic -> board netlist -> board
+    │   ├── sch_import.py        reads a .kicad_sch's connectivity without kicad-cli
     │   ├── planner.py           Nemotron generate → complete → verify → repair loop
     │   ├── llm_client.py        NVIDIA API / Ollama / any OpenAI-compatible endpoint (retries, hedging)
     │   ├── symbol_index.py      searchable index of all installed KiCad symbols (built in a separate process)
     │   ├── design.py            the design format every module shares
     │   ├── circuitproof_core.py deterministic rule referee
+    │   ├── readiness_rules.py   boot, reset, programming, power-source and prompt-coverage rules
+    │   ├── design_rules.py      crystal, regulator, LED, USB-C, op-amp and MOSFET rules
     │   ├── generator.py         KiCad schematic writer (real symbols, real pin positions, all units)
     │   ├── scan_project.py      reads existing .kicad_sch via kicad-cli, runs KiCad ERC
     │   ├── knowledge_store.py   SQLite: part facts, symbol mappings, mistakes
@@ -216,6 +302,9 @@ LED and crystal is connected at both ends.
     │   ├── report_exporter.py   Markdown audit report
     │   ├── timing.py            [timing] logs and generation stages
     │   ├── ui_compat.py         shapes results for the studio
+    │   ├── readiness_test.py    offline tests for the readiness rules and board completion
+    │   ├── design_rules_test.py offline tests for the design rules
+    │   ├── readiness_realcheck.py runs the rules on existing .kicad_sch files
     │   └── selftest.py          offline tests
     ├── demo/                    buggy_i2c.json (planted bugs), good_i2c.json (fixed)
     ├── data/                    SQLite database and symbol index cache (created automatically, not committed)

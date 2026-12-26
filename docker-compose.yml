@@ -1,0 +1,19 @@
+# docker compose up -d   (reads .env; set CP_ACCESS_TOKEN there)
+services:
+  circuitproof:
+    build: .
+    env_file: .env
+    environment:
+      CP_PUBLIC: "1"
+      CP_TRUST_PROXY: "1"
+    ports:
+      - "8000:8000"
+    volumes:
+      - cp-data:/app/backend/data
+      - cp-exports:/app/backend/exports
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 2
+volumes:
+  cp-data:
+  cp-exports:
