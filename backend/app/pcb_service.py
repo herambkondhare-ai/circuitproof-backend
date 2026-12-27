@@ -164,6 +164,15 @@ def rules_from_options(opts):
     return r
 
 
+def _plane_line(gp):
+    if not gp:
+        return "- Ground plane: none (no ground net)"
+    if not gp.get("filled"):
+        return f"- Ground plane: {gp['net']} pour outline only (press B in KiCad to fill it)"
+    area = ", ".join(f"{k} {v} mm²" for k, v in gp.get("area_mm2", {}).items())
+    return f"- Ground plane: **{gp['net']} filled on both layers** ({area}), {gp['stitching_vias']} stitching vias"
+
+
 def report_md(name, res, kicad):
     st = res["stats"]
     lines = [f"# CircuitProof PCB report: {name}", "",
@@ -175,7 +184,8 @@ def report_md(name, res, kicad):
              f"- KiCad DRC: " + (f"{kicad['errors']} errors, {kicad['warnings']} warnings, "
                                 f"{kicad['unconnected']} unconnected" if kicad else "not run (kicad-cli not found)"),
              f"- Footprints: {st['footprints']['library']} from KiCad libraries, {st['footprints']['generated']} "
-             f"drawn from their KiCad names, {st['footprints']['generic']} generic placeholders", "",
+             f"drawn from their KiCad names, {st['footprints']['generic']} generic placeholders",
+             _plane_line(st.get("ground_plane")), "",
              "## Rules", ""]
     lines += [f"- {k}: {v}" for k, v in res["rules"].items() if k not in ("seed",)]
     if kicad and kicad.get("items"):
@@ -192,11 +202,11 @@ def report_md(name, res, kicad):
         lines += [f"- {u['net']}: {u['missing_links']} link(s) between " + " | ".join(", ".join(g) for g in u["pads"])
                   for u in res["unrouted"]]
     if res["notes"]:
-        lines += ["", "## Footprint notes", ""] + [f"- {n}" for n in res["notes"]]
+        lines += ["", "## Notes", ""] + [f"- {n}" for n in res["notes"]]
     lines += ["", "## Placement", "", "| Ref | Value | Footprint | X (mm) | Y (mm) | Rot |", "|---|---|---|---|---|---|"]
     lines += [f"| {p['ref']} | {p['value']} | {p['footprint']} ({p['footprint_source']}) | {p['x']} | {p['y']} | "
               f"{p['rotation']} |" for p in res["placement"]]
-    lines += ["", "Open the .kicad_pcb in KiCad 8/9, press **B** to fill the GND pour, and run the DRC before ordering."]
+    lines += ["", "Open the .kicad_pcb in KiCad 8/9 and run the DRC before ordering. The GND plane is already filled; press **B** to refill it after moving anything."]
     return "\n".join(lines) + "\n"
 
 

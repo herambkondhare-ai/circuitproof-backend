@@ -30,6 +30,7 @@ from design import is_ground_net, rail_voltage
 from footprints import FootprintLibrary, Footprint
 from generator import QStr, dump_sexpr, parse_sexpr
 from pcb_geometry import Capsule, Circle, Copper, CopperIndex, Rect, distance
+from pcb_pour import compute_pour, pour_violations
 
 
 class PCBError(RuntimeError):
@@ -48,6 +49,7 @@ class Rules:
     part_gap: float = 0.8        # extra courtyard spacing for passives
     ic_gap: float = 3.0          # fan-out room around ICs and connectors
     mounting_holes: bool = True
+    ground_plane: bool = True    # fill the GND pour on both layers (needs shapely) and add stitching vias
     route_time_s: float = 20.0
     seed: int = 7
 
@@ -1474,6 +1476,22 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
                 (router.tracks if cu.kind == "track" else router.vias).remove(cu.item)
                 removed += 1
     leftovers = drc(router, rules)
+    router.pour = None
+    gnd = next((n for n in router.net_ids if is_ground_net(n)), None)
+    if gnd and rules.ground_plane:
+        pour = compute_pour(router, parts, board, holes, rules, gnd)
+        problems = pour_violations(pour, router, rules)
+        if pour is not None and problems:        # never ship a plane we cannot vouch for: fall back to unfilled
+            for x, y in pour.stitch:
+                v = next(v for v in router.vias if v["at"] == (x, y) and v["conn"] is None)
+                router.index.remove(v["cu"])
+                router.vias.remove(v)
+            notes.append(f"Ground plane left unfilled: {len(problems)} clearance problem(s) in the computed fill; "
+                         "press B in KiCad to fill it.")
+            pour = None
+        elif pour is None:
+            notes.append("Ground plane left unfilled (install shapely to fill it); press B in KiCad to fill it.")
+        router.pour = pour
     groups = connectivity(router)
     unrouted = []
     for name in nets:
@@ -1495,6 +1513,9 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
         "tracks": len(router.tracks), "vias": len(router.vias), "widened_supply_tracks": widened,
         "track_length_mm": round(sum(math.dist(t["start"], t["end"]) for t in router.tracks), 1),
         "drc_violations": len(leftovers), "removed_for_clearance": removed,
+        "ground_plane": ({"net": router.pour.net, "filled": True, "stitching_vias": len(router.pour.stitch),
+                          "area_mm2": router.pour.area_mm2} if router.pour else
+                         {"net": gnd, "filled": False} if gnd else None),
         "routing_passes": attempts, "seconds": round(time.monotonic() - t0, 1),
         "placement_profile": best_layout["profile"],
         "footprints": {"library": sum(p.fp.source == "library" for p in parts.values()),
@@ -1734,15 +1755,24 @@ def write_kicad_pcb(path, project, parts, router, board, holes, rules):
         out.append(f"  (via (at {_n(x)} {_n(y)}) (size {_n(rules.via_size)}) (drill {_n(rules.via_drill)}) "
                    f'(layers "F.Cu" "B.Cu") (net {v["net"]}) (uuid {_u()}))')
     gnd = next((n for n in router.net_ids if is_ground_net(n)), None)
+    pour = getattr(router, "pour", None)
     if gnd:
         e = rules.edge_clearance
-        for layer in ("B.Cu",):
-            out.append(f"  (zone (net {router.net_ids[gnd]}) (net_name {_q(gnd)}) (layer {_q(layer)}) (uuid {_u()}) "
-                       f"(hatch edge 0.5)\n    (connect_pads (clearance {_n(rules.clearance + 0.1)}))\n"
-                       f"    (min_thickness 0.25) (filled_areas_thickness no)\n"
-                       f"    (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))\n"
-                       f"    (polygon (pts (xy {_n(x0 + e)} {_n(y0 + e)}) (xy {_n(x1 - e)} {_n(y0 + e)}) "
-                       f"(xy {_n(x1 - e)} {_n(y1 - e)}) (xy {_n(x0 + e)} {_n(y1 - e)}))))")
+        # filled: the GND plane on both layers, solid pad connection, fill computed by pcb_pour (KiCad 9's CLI cannot
+        # refill zones). Unfilled fallback: the old bottom-layer outline only, filled by pressing B in KiCad.
+        for layer in (("F.Cu", "B.Cu") if pour else ("B.Cu",)):
+            fills = pour.layers.get(layer, []) if pour else []
+            zone = [f"  (zone (net {router.net_ids[gnd]}) (net_name {_q(gnd)}) (layer {_q(layer)}) (uuid {_u()}) "
+                    f"(name \"{gnd} plane\") (hatch edge 0.5)",
+                    f"    (connect_pads {'yes ' if pour else ''}(clearance {_n(rules.clearance + 0.1)}))",
+                    "    (min_thickness 0.25) (filled_areas_thickness no)",
+                    f"    (fill {'yes ' if fills else ''}(thermal_gap 0.5) (thermal_bridge_width 0.5) (island_removal_mode 0))",
+                    f"    (polygon (pts (xy {_n(x0 + e)} {_n(y0 + e)}) (xy {_n(x1 - e)} {_n(y0 + e)}) "
+                    f"(xy {_n(x1 - e)} {_n(y1 - e)}) (xy {_n(x0 + e)} {_n(y1 - e)})))"]
+            for pts in fills:
+                zone.append(f"    (filled_polygon (layer {_q(layer)}) (pts "
+                            + " ".join(f"(xy {_n(x)} {_n(y)})" for x, y in pts) + "))")
+            out.append("\n".join(zone) + ")")
     out.append(")")
     text = "\n".join(out) + "\n"
     parse_sexpr(text)  # must be well-formed
@@ -1768,6 +1798,13 @@ def render_svg(parts, router, board, holes, groups=None, scale=12):
          f'height="{_n(H * scale)}" style="background:#0b1220">',
          f'<rect x="{X(x0)}" y="{Y(y0)}" width="{_n(x1 - x0)}" height="{_n(y1 - y0)}" rx="0.6" fill="#0f3d2e" '
          f'stroke="#e5c07b" stroke-width="0.15"/>']
+    pour = getattr(router, "pour", None)
+    if pour:                                   # ground plane under everything: faint, so tracks stay readable
+        for layer, col in (("B.Cu", "#3b82f6"), ("F.Cu", "#ef4444")):
+            for pts in pour.layers.get(layer, []):
+                d = "M" + " L".join(f"{X(x)} {Y(y)}" for x, y in pts) + " Z"
+                s.append(f'<path d="{d}" fill="{col}" fill-opacity="0.13" stroke="none"><title>{escape(pour.net)} '
+                         f'plane ({layer})</title></path>')
     for layer, col, op in (("B.Cu", "#3b82f6", 0.85), ("F.Cu", "#ef4444", 0.9)):
         for t in router.tracks:
             if t["layer"] != layer:

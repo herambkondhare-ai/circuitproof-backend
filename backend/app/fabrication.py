@@ -55,6 +55,12 @@ class Gerber:
             d = self.ap(f"C,{2 * (shape.r + grow):.4f}")
             self.ops.append(f"D{d}*\n{self.xy(shape.x1, shape.y1)}D02*\n{self.xy(shape.x2, shape.y2)}D01*")
 
+    def region(self, pts):
+        """Filled polygon (G36/G37 region), e.g. a ground-plane piece."""
+        out = ["G36*", f"{self.xy(*pts[0])}D02*"] + [f"{self.xy(*p)}D01*" for p in pts[1:]]
+        out += [f"{self.xy(*pts[0])}D01*", "G37*"]
+        self.ops.append("\n".join(out))
+
     def line(self, pts, width):
         d = self.ap(f"C,{width:.4f}")
         out = [f"D{d}*", f"{self.xy(*pts[0])}D02*"] + [f"{self.xy(*p)}D01*" for p in pts[1:]]
@@ -95,6 +101,11 @@ def own_gerbers(result, folder, name):
         "Edge_Cuts": Gerber("Profile,NP", board=board),
     }
     pth, npth = [], []
+    pour = getattr(router, "pour", None)
+    if pour:                                   # ground plane first; pads and tracks are drawn over it
+        for L, polys in pour.layers.items():
+            for pts in polys:
+                layers["F_Cu" if L == "F.Cu" else "B_Cu"].region(pts)
     for p in parts.values():
         for pad in p.fp.pads:
             sh = p.pad_shape(pad)
@@ -215,7 +226,8 @@ Files
   {name}.kicad_pcb   the board, open it in KiCad 8 or 9
 
 Before you order
-  1. Open the .kicad_pcb in KiCad, press B to fill the GND pour on B.Cu, then run Inspect > Design Rules Checker.
+  1. Open the .kicad_pcb in KiCad and run Inspect > Design Rules Checker (the GND plane is already filled;
+     after moving anything, press B to refill it).
   2. Check every footprint marked "generic" or "generated" in the report against the part's datasheet.
   3. Look at the 3D view (Alt+3) for parts that collide or face the wrong way.
 CircuitProof is a prototype: review the design before spending money on it.

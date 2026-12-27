@@ -3,3 +3,4 @@ uvicorn[standard]>=0.29
 python-multipart>=0.0.9
 openai>=1.30,<3
 numpy>=1.26
+shapely>=2.0
