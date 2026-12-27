@@ -43,9 +43,16 @@ Tick **"Also place & route the PCB"** in the studio (or call `POST /api/pcb`, or
 - **Checking**: every pad, track, via, hole and the board edge is checked on exact geometry; anything that would
   break clearance is removed and reported as unrouted, so the board file is DRC-clean by construction. When
   `kicad-cli` is installed, KiCad's own DRC runs on the result too.
-- **Output**: a KiCad 8/9 `.kicad_pcb` (with a GND pour on the bottom layer: press **B** in KiCad to fill it),
-  an SVG preview, a report, and a fabrication zip with Gerbers, Excellon drill files, `bom.csv` and `cpl.csv` in
-  JLCPCB format.
+- **Ground plane**: the GND net is poured and **filled** on both layers (KiCad 9's command line cannot refill
+  zones, so CircuitProof computes the fill itself: zone clearance, edge, holes, keep-outs, no slivers, no floating
+  islands), with stitching vias every 8 mm where both layers have plane, never under a part. An independent check
+  rejects any fill that comes too close to other copper.
+- **Silkscreen**: reference labels are placed, not copied: each one takes the nearest free spot around its part
+  (upright, 1.0 mm text, smaller only when crowded), clear of pads, vias, holes, other labels, footprint outlines
+  and the board edge. Footprints drawn from their name get an outline that stops short of the pads, a pin-1 dot,
+  a cathode bar (diodes, LEDs) or a "+" (polarized capacitors). Mounting holes use KiCad's own library footprint.
+- **Output**: a KiCad 8/9 `.kicad_pcb`, an SVG preview, a report, and a fabrication zip with Gerbers, Excellon
+  drill files, `bom.csv` and `cpl.csv` in JLCPCB format.
 
 On the 21 real designs in the repo, all 21 boards route 100% (610 of 610 connections) with 0 clearance
 violations, in 1.3 s on average (`backend/app/pcb_bench.py`; results in `backend/app/pcb_bench_results.md`).

@@ -31,6 +31,7 @@ from footprints import FootprintLibrary, Footprint
 from generator import QStr, dump_sexpr, parse_sexpr
 from pcb_geometry import Capsule, Circle, Copper, CopperIndex, Rect, distance
 from pcb_pour import compute_pour, pour_violations
+from pcb_silk import generated_silk, place_board_name, place_labels
 
 
 class PCBError(RuntimeError):
@@ -1492,6 +1493,7 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
         elif pour is None:
             notes.append("Ground plane left unfilled (install shapely to fill it); press B in KiCad to fill it.")
         router.pour = pour
+    router.labels = place_labels(parts, board, holes, [v["at"] for v in router.vias], notes)
     groups = connectivity(router)
     unrouted = []
     for name in nets:
@@ -1503,7 +1505,7 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
                       for n in nets)
     missing = sum(u["missing_links"] for u in unrouted)
 
-    write_kicad_pcb(out_path, project, parts, router, board, holes, rules)
+    write_kicad_pcb(out_path, project, parts, router, board, holes, rules, fplib)
     svg = render_svg(parts, router, board, holes, groups)
     stats = {
         "board_mm": [round(board[2] - board[0], 2), round(board[3] - board[1], 2)],
@@ -1593,6 +1595,31 @@ def _strip_ids(node):
     return [_strip_ids(c) for c in node if not (isinstance(c, list) and c and c[0] in ("uuid", "tstamp"))]
 
 
+def _to_local(p, bx, by):
+    """Board point -> footprint-local coordinates (inverse of Part.xform)."""
+    a = math.radians(p.rot)
+    c, s = round(math.cos(a), 9), round(math.sin(a), 9)
+    dx, dy = bx - p.x, by - p.y
+    return dx * c - dy * s, dx * s + dy * c
+
+
+def _on_silk(node):
+    layer = next((c for c in node if isinstance(c, list) and c and c[0] == "layer"), None)
+    return layer is not None and str(layer[1]) == "F.SilkS"
+
+
+def _place_text(node, p, label):
+    """Move a footprint text to the label placer's spot: upright, centred, at the chosen size."""
+    lx, ly = _to_local(p, label.x, label.y)
+    at = next((c for c in node if isinstance(c, list) and c and c[0] == "at"), None)
+    if at is not None:
+        at[1:] = [_n(lx), _n(ly), "0"]
+    eff = next((c for c in node if isinstance(c, list) and c and c[0] == "effects"), None)
+    if eff is not None:
+        eff[1:] = [["font", ["size", _n(label.size), _n(label.size)], ["thickness", _n(label.thickness)]]]
+    node[:] = [c for c in node if not (isinstance(c, list) and c and c[0] == "hide")]
+
+
 def _set_angle(node, rot):
     at = next((c for c in node if isinstance(c, list) and c and c[0] == "at"), None)
     if at is not None and rot:
@@ -1630,7 +1657,7 @@ def _zone_to_board(z, p):
     return walk(z)
 
 
-def _footprint_sexpr(p, net_ids):
+def _footprint_sexpr(p, net_ids, label=None):
     fp = p.fp
     if fp.sexpr is not None and any(isinstance(c, list) and c and c[0] == "zone" for c in fp.sexpr):
         zones = []                       # the library footprint brings its own keep-out zones
@@ -1652,13 +1679,19 @@ def _footprint_sexpr(p, net_ids):
                     c[2] = type(c[1])(p.ref if key == "Reference" else (p.value or p.ref))
                 elif key in ("Footprint", "Datasheet", "Description"):
                     continue
-                _set_angle(c, p.rot)
+                if key == "Reference" and label is not None and _on_silk(c):
+                    _place_text(c, p, label)
+                else:
+                    _set_angle(c, p.rot)
             if tag == "fp_text" and len(c) > 2:
                 if str(c[1]) == "reference":
                     c[2] = type(c[2])(p.ref)
                 elif str(c[1]) == "value":
                     c[2] = type(c[2])(p.value or p.ref)
-                _set_angle(c, p.rot)
+                if str(c[1]) == "reference" and label is not None and _on_silk(c):
+                    _place_text(c, p, label)
+                else:
+                    _set_angle(c, p.rot)
             if tag == "pad":
                 _set_angle(c, p.rot)
                 body.append(("pad", c))
@@ -1686,19 +1719,19 @@ def _footprint_sexpr(p, net_ids):
     # generated footprint
     x0, y0, x1, y1 = fp.courtyard
     smd = all(pad.kind == "smd" for pad in fp.pads if pad.kind != "np_thru_hole")
+    if label is not None:
+        lx, ly = _to_local(p, label.x, label.y)
+        ref_at = f"(at {_n(lx)} {_n(ly)} 0)"
+        ref_font = f"(effects (font (size {_n(label.size)} {_n(label.size)}) (thickness {_n(label.thickness)})))"
+    else:
+        ref_at, ref_font = f"(at 0 {_n(y0 - 0.8)} {p.rot})", _SMALL_FONT
     lines = [
-        f'    (property "Reference" {_q(p.ref)} (at 0 {_n(y0 - 0.8)} {p.rot}) (layer "F.SilkS") (uuid {_u()}) {_SMALL_FONT})',
+        f'    (property "Reference" {_q(p.ref)} {ref_at} (layer "F.SilkS") (uuid {_u()}) {ref_font})',
         f'    (property "Value" {_q(p.value or p.ref)} (at 0 {_n(y1 + 0.8)} {p.rot}) (layer "F.Fab") (uuid {_u()}) {_SMALL_FONT})',
         f"    (attr {'smd' if smd else 'through_hole'})",
         f'    (fp_rect (start {_n(x0)} {_n(y0)}) (end {_n(x1)} {_n(y1)}) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd") (uuid {_u()}))',
     ]
-    pads = [pd for pd in fp.pads if pd.num]
-    first = next((pd for pd in pads if pd.num == "1"), None)
-    if first is not None and len(pads) > 2:  # silkscreen pin-1 dot
-        ex = first.extent()[0] + 0.45
-        dx = first.x - ex if first.x <= 0 else first.x + ex
-        lines.append(f'    (fp_circle (center {_n(dx)} {_n(first.y)}) (end {_n(dx + 0.15)} {_n(first.y)}) '
-                     f'(stroke (width 0.12) (type solid)) (fill solid) (layer "F.SilkS") (uuid {_u()}))')
+    lines += ["    " + g[:-1] + f" (uuid {_u()}))" for g in generated_silk(p)]   # outline, pin 1 / polarity
     for i, pad in enumerate(fp.pads):
         ang = (pad.angle + p.rot) % 360
         at = f"(at {_n(pad.x)} {_n(pad.y)}{' ' + _n(ang) if ang else ''})"
@@ -1723,7 +1756,27 @@ def _footprint_sexpr(p, net_ids):
     return "\n".join(head + lines + zones) + "\n  )"
 
 
-def write_kicad_pcb(path, project, parts, router, board, holes, rules):
+MOUNTING_HOLE = "MountingHole:MountingHole_3.2mm_M3"
+
+
+def _library_hole(fp, x, y, ref):
+    """KiCad's own mounting-hole footprint, unchanged apart from position and reference."""
+    lines = [f"  (footprint {_q(fp.name)}", '    (layer "F.Cu")', f"    (uuid {_u()})", f"    (at {_n(x)} {_n(y)})"]
+    for c in _strip_ids(fp.sexpr)[2:]:
+        if not isinstance(c, list) or not c or c[0] in ("version", "generator", "generator_version", "layer",
+                                                        "embedded_fonts", "at"):
+            continue
+        if c[0] == "property" and len(c) > 2 and str(c[1]) == "Reference":
+            c[2] = type(c[1])(ref)
+            if not any(isinstance(x, list) and x and x[0] == "hide" for x in c):
+                c.append(["hide", "yes"])      # near the board corner it would print off the edge
+        if c[0] == "fp_text" and len(c) > 2 and str(c[1]) == "reference":
+            c[2] = type(c[2])(ref)
+        lines.append("    " + dump_sexpr(c, 2))
+    return "\n".join(lines) + "\n  )"
+
+
+def write_kicad_pcb(path, project, parts, router, board, holes, rules, fplib=None):
     names = {v: k for k, v in router.net_ids.items()}
     version = max([20240108] + [p.fp.version for p in parts.values()])  # never older than a library footprint
     out = ["(kicad_pcb", f"  (version {version})", '  (generator "circuitproof")', '  (generator_version "2.1")',
@@ -1734,8 +1787,12 @@ def write_kicad_pcb(path, project, parts, router, board, holes, rules):
     for i in sorted(names):
         out.append(f"  (net {i} {_q(names[i])})")
     for p in sorted(parts.values(), key=lambda p: _natural(p.ref)):
-        out.append(_footprint_sexpr(p, router.net_ids))
-    for hx, hy, r in holes:
+        out.append(_footprint_sexpr(p, router.net_ids, getattr(router, "labels", {}).get(p.ref)))
+    hole_fp = fplib.load(MOUNTING_HOLE) if fplib is not None else None
+    for k, (hx, hy, r) in enumerate(holes, 1):
+        if hole_fp is not None and hole_fp.sexpr is not None:
+            out.append(_library_hole(hole_fp, hx, hy, f"H{k}"))
+            continue
         out.append(f'  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (uuid {_u()}) (at {_n(hx)} {_n(hy)})\n'
                    f'    (property "Reference" "H" (at 0 -2.6 0) (layer "F.Fab") (uuid {_u()}) {_SMALL_FONT})\n'
                    f"    (attr exclude_from_pos_files exclude_from_bom)\n"
@@ -1744,8 +1801,10 @@ def write_kicad_pcb(path, project, parts, router, board, holes, rules):
     x0, y0, x1, y1 = board
     out.append(f"  (gr_rect (start {_n(x0)} {_n(y0)}) (end {_n(x1)} {_n(y1)}) (stroke (width 0.1) (type default)) "
                f'(fill none) (layer "Edge.Cuts") (uuid {_u()}))')
-    out.append(f'  (gr_text {_q(project[:40])} (at {_n(x0 + 1.2)} {_n(y1 - 1.2)} 0) (layer "F.SilkS") (uuid {_u()})\n'
-               f"    (effects (font (size 0.8 0.8) (thickness 0.12)) (justify left bottom)))")
+    name_at = place_board_name(project[:40], board, parts, holes, getattr(router, "labels", {}))
+    if name_at is not None:
+        out.append(f'  (gr_text {_q(project[:40])} (at {_n(name_at[0])} {_n(name_at[1])} 0) (layer "F.SilkS") (uuid {_u()})\n'
+                   f"    (effects (font (size 0.8 0.8) (thickness 0.12)) (justify left bottom)))")
     for t in router.tracks:
         (xa, ya), (xb, yb) = t["start"], t["end"]
         out.append(f"  (segment (start {_n(xa)} {_n(ya)}) (end {_n(xb)} {_n(yb)}) (width {_n(t['width'])}) "
@@ -1840,6 +1899,11 @@ def render_svg(parts, router, board, holes, groups=None, scale=12):
                              f'stroke="#0b1220" stroke-width="{_n(hs.r * 2)}" stroke-linecap="round"/>')
                 else:
                     s.append(f'<circle cx="{X(hs.cx)}" cy="{Y(hs.cy)}" r="{_n(hs.r)}" fill="#0b1220"/>')
+        lb = getattr(router, "labels", {}).get(p.ref)
+        if lb is not None:                     # where the silkscreen prints it
+            s.append(f'<text x="{X(lb.x)}" y="{Y(lb.y)}" font-size="{_n(lb.size)}" fill="#f8fafc" '
+                     f'text-anchor="middle" dominant-baseline="central" font-family="monospace">{escape(p.ref)}</text>')
+            continue
         fs = max(0.6, min(1.2, (cx1 - cx0) / max(len(p.ref), 1) * 0.9))
         s.append(f'<text x="{X((cx0 + cx1) / 2)}" y="{Y((cy0 + cy1) / 2)}" font-size="{_n(fs)}" fill="#f8fafc" '
                  f'text-anchor="middle" dominant-baseline="central" font-family="monospace" '
