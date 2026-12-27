@@ -181,7 +181,9 @@ def plane_groups(router, pour, gid, polygons=None):
         for k, g in enumerate(geoms):
             for j in tree.query(g):
                 L, poly = pieces[int(j)]
-                if L in items[k].layers and poly.intersects(g):
+                present = L in items[k].layers or (L.startswith("In") and "F.Cu" in items[k].layers
+                                                   and "B.Cu" in items[k].layers)   # vias / THT pads pass through
+                if present and poly.intersects(g):
                     union(k, n_items + int(j))
         # overlapping plane pieces on one layer are one area
         ptree = STRtree([g for _, g in pieces])

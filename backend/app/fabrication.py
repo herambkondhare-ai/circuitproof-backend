@@ -106,6 +106,10 @@ def own_gerbers(result, folder, name):
         for L, polys in pour.layers.items():
             for pts in polys:
                 layers["F_Cu" if L == "F.Cu" else "B_Cu"].region(pts)
+        for k, (L, (net, polys)) in enumerate(sorted((getattr(pour, "inner", None) or {}).items())):
+            g = layers.setdefault(L.replace(".", "_"), Gerber(f"Copper,L{k + 2},Inr", board=board))
+            for pts in polys:
+                g.region(pts)
     for p in parts.values():
         for pad in p.fp.pads:
             sh = p.pad_shape(pad)
@@ -136,7 +140,10 @@ def own_gerbers(result, folder, name):
     bx0, by0, bx1, by1 = board
     layers["Edge_Cuts"].line([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1), (bx0, by0)], 0.1)
     ext = {"F_Cu": "gtl", "B_Cu": "gbl", "F_Mask": "gts", "B_Mask": "gbs", "F_Paste": "gtp",
-           "F_Silkscreen": "gto", "Edge_Cuts": "gm1"}
+           "F_Silkscreen": "gto", "Edge_Cuts": "gm1", "In1_Cu": "g2", "In2_Cu": "g3"}
+    if result.get("stats", {}).get("layers") == 1:      # single-sided: nothing on the bottom
+        for k in ("B_Cu", "B_Mask"):
+            layers.pop(k, None)
     files = []
     for key, g in layers.items():
         path = os.path.join(folder, f"{name}-{key}.{ext[key]}")
@@ -152,11 +159,19 @@ def own_gerbers(result, folder, name):
     return files
 
 
-def kicad_gerbers(cli, board_path, folder):
+def gerber_layers(copper_layers=2):
+    """Layers for the board house: single-sided boards have copper, mask and legend on the top only."""
+    if copper_layers == 1:
+        return "F.Cu,F.Paste,F.SilkS,F.Mask,Edge.Cuts"
+    inner = ",In1.Cu,In2.Cu" if copper_layers == 4 else ""
+    return f"F.Cu{inner},B.Cu,F.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts"
+
+
+def kicad_gerbers(cli, board_path, folder, copper_layers=2):
     """Gerbers + drill via kicad-cli. Returns the files, or None when the export fails."""
     try:
         subprocess.run([cli, "pcb", "export", "gerbers", "--output", folder + os.sep,
-                        "--layers", "F.Cu,B.Cu,F.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts", board_path],
+                        "--layers", gerber_layers(copper_layers), board_path],
                        capture_output=True, text=True, timeout=120, check=True)
         subprocess.run([cli, "pcb", "export", "drill", "--output", folder + os.sep, board_path],
                        capture_output=True, text=True, timeout=120, check=True)
@@ -241,7 +256,7 @@ def make_package(result, board_path, zip_path, name, kicad_cli=None):
         os.makedirs(gdir)
         files, writer = None, "CircuitProof (built-in)"
         if kicad_cli:
-            files = kicad_gerbers(kicad_cli, board_path, gdir)
+            files = kicad_gerbers(kicad_cli, board_path, gdir, result.get("stats", {}).get("layers", 2))
             if files:
                 writer = "KiCad (kicad-cli)"
         if not files:

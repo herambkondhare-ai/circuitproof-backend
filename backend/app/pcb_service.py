@@ -160,8 +160,40 @@ def rules_from_options(opts):
                 pass
     if "mounting_holes" in (opts or {}):
         r.mounting_holes = bool(opts["mounting_holes"])
+    layers = str((opts or {}).get("layers", "auto")).strip().lower()
+    if layers in ("1", "2", "4"):
+        r.layers = int(layers)
+    elif layers in ("top", "2top", "top_only"):            # 2 layers, every track on top
+        r.layers, r.top_only = 2, True
     r.via_drill = min(r.via_drill, r.via_size - 0.2)
     return r
+
+
+def _layer_lines(st):
+    n = st.get("layers", 2)
+    what = {1: "1 layer (single-sided)", 2: "2 layers", 4: "4 layers"}.get(n, f"{n} layers")
+    if n == 2 and st.get("top_only"):
+        what = "2 layers, every track on the top layer"
+    out = ["## Layer stack", "", f"- **{what}**: {st.get('layer_reason', '')}"]
+    if n == 4:
+        out.append(f"- Stack: top signals / inner 1 GND plane / inner 2 {st.get('power_plane') or 'power'} plane / "
+                   "bottom signals")
+    return out + [""]
+
+
+def _fab_lines(st):
+    fab = st.get("fabrication")
+    if not fab:
+        return []
+    out = [f"## Manufacturability ({fab['house']}, {fab['layers']} layers)", "",
+           f"- Verdict: **{'ready to order' if fab['ok'] else 'fix before ordering'}**", "",
+           "| Check | This board | Limit | |", "|---|---|---|---|"]
+    out += [f"| {c['check']} | {c['value']} | {c['limit']} | {'OK' if c['ok'] else 'CHECK'} |" for c in fab["checks"]]
+    q = st.get("track_quality") or {}
+    if q.get("cleaned"):
+        out.append("")
+        out.append("- Track clean-up: " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in q["cleaned"].items()))
+    return out + [""]
 
 
 def _si_lines(si):
@@ -209,7 +241,8 @@ def report_md(name, res, kicad):
                                 f"{kicad['unconnected']} unconnected" if kicad else "not run (kicad-cli not found)"),
              f"- Footprints: {st['footprints']['library']} from KiCad libraries, {st['footprints']['generated']} "
              f"drawn from their KiCad names, {st['footprints']['generic']} generic placeholders",
-             _plane_line(st.get("ground_plane")), ""] + _si_lines(st.get("signal_integrity")) + ["",
+             _plane_line(st.get("ground_plane")), ""] + _layer_lines(st) + _fab_lines(st) + \
+        _si_lines(st.get("signal_integrity")) + ["",
              "## Rules", ""]
     lines += [f"- {k}: {v}" for k, v in res["rules"].items() if k not in ("seed",)]
     if kicad and kicad.get("items"):

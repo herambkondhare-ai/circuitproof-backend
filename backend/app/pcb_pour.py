@@ -41,6 +41,7 @@ class Pour:
     layers: dict = field(default_factory=dict)   # layer -> list of point lists (each a simple polygon)
     stitch: list = field(default_factory=list)   # (x, y) of stitching vias added
     area_mm2: dict = field(default_factory=dict)
+    inner: dict = field(default_factory=dict)     # 4 layers: inner layer -> (net name, [polygon points])
 
 
 def zone_clearance(rules):
@@ -130,7 +131,7 @@ def _opening(g, width):
     return g.buffer(-width / 2, quad_segs=8).buffer(width / 2, quad_segs=8).intersection(g)
 
 
-def compute_pour(router, parts, board, holes, rules, net_name, stitch=True):
+def compute_pour(router, parts, board, holes, rules, net_name, stitch=True, layers=LAYERS):
     """Fill `net_name` on both layers; adds stitching vias to the router. Returns a Pour, or None without shapely."""
     if not HAVE_SHAPELY or net_name not in router.net_ids:
         return None
@@ -162,11 +163,11 @@ def compute_pour(router, parts, board, holes, rules, net_name, stitch=True):
             return []
         return [p for p in _polys(fill) if p.intersects(conn)]
 
-    raws = {L: raw_fill(L) for L in LAYERS}
-    kept = {L: keep_connected(*raws[L]) for L in LAYERS}
+    raws = {L: raw_fill(L) for L in layers}
+    kept = {L: keep_connected(*raws[L]) for L in layers}
 
     added = []
-    if stitch and kept["F.Cu"] and kept["B.Cu"]:
+    if stitch and len(layers) == 2 and kept["F.Cu"] and kept["B.Cu"]:
         both = unary_union(kept["F.Cu"]).intersection(unary_union(kept["B.Cu"]))
         r = rules.via_size / 2
         # never under a part: a via under a module or IC body can short against its metal underside or exposed pad
@@ -193,11 +194,11 @@ def compute_pour(router, parts, board, holes, rules, net_name, stitch=True):
                 router.add_via(x, y, gid, None)
                 added.append((x, y))
         if added:                                       # stitching vias are GND copper too: islands they touch count
-            raws = {L: raw_fill(L) for L in LAYERS}
-            kept = {L: keep_connected(*raws[L]) for L in LAYERS}
+            raws = {L: raw_fill(L) for L in layers}
+            kept = {L: keep_connected(*raws[L]) for L in layers}
 
     pour = Pour(net=net_name, net_id=gid, clearance=zc, stitch=added)
-    for L in LAYERS:
+    for L in layers:
         pieces = []
         for p in kept[L]:
             p = p.simplify(0.005, preserve_topology=True)
@@ -231,4 +232,58 @@ def pour_violations(pour, router, rules):
         bx0, by0, bx1, by1 = fill.bounds
         if min(bx0 - x0, by0 - y0, x1 - bx1, y1 - by1) < rules.edge_clearance - 1e-3:
             issues.append({"layer": L, "kind": "edge"})
+    for L, (net, polys) in (pour.inner or {}).items():
+        for kind, owner in inner_violations(polys, router.net_ids.get(net), router, zc):
+            issues.append({"layer": L, "kind": kind, "owner": owner})
     return issues
+
+
+def _through(cu):
+    """Copper that passes through the inner layers: vias and plated through-hole pads."""
+    return cu.kind == "via" or (cu.kind == "pad" and "F.Cu" in cu.layers and "B.Cu" in cu.layers)
+
+
+def inner_plane(router, board, holes, rules, net_name, layer):
+    """Solid plane of `net_name` on an inner layer: the board minus an anti-pad (zone clearance) around every
+    other-net via and through-hole pad, every hole and keep-out. Islands touching none of the net's vias or
+    through-hole pads are dropped. Returns fractured polygons (lists of points)."""
+    if not HAVE_SHAPELY or net_name not in router.net_ids:
+        return []
+    nid = router.net_ids[net_name]
+    zc = zone_clearance(rules)
+    x0, y0, x1, y1 = board
+    e = rules.edge_clearance + EPS
+    outline = box(x0 + e, y0 + e, x1 - e, y1 - e)
+    cut, conn = [], []
+    for cu in router.index.items:
+        if cu.kind == "hole":
+            cut.append(_geom(cu.shape, zc + EPS if isinstance(cu.shape, Circle) else EPS))
+        elif _through(cu):
+            (conn if cu.net == nid else cut).append(_geom(cu.shape) if cu.net == nid else _geom(cu.shape, zc + EPS))
+    fill = outline.difference(unary_union(cut)) if cut else outline
+    fill = _opening(fill, MIN_WIDTH)
+    if not conn:
+        return []
+    c = unary_union(conn)
+    out = []
+    for p in _polys(fill):
+        if p.intersects(c):
+            p = p.simplify(0.005, preserve_topology=True)
+            for q in (_fracture(p) if p.interiors else [p]):
+                if q.area > 0.05:
+                    out.append([(round(x, 4), round(y, 4)) for x, y in list(q.exterior.coords)[:-1]])
+    return out
+
+
+def inner_violations(polys, net_id, router, clearance):
+    """Inner plane vs other-net through copper and holes."""
+    if not polys:
+        return []
+    fill = unary_union([Polygon(p) for p in polys])
+    bad = []
+    for cu in router.index.items:
+        if cu.kind == "hole" or (_through(cu) and cu.net != net_id):
+            need = (clearance if cu.kind != "hole" or isinstance(cu.shape, Circle) else 0.0) - 1e-3
+            if fill.distance(_geom(cu.shape)) < need:
+                bad.append((cu.kind, cu.owner))
+    return bad

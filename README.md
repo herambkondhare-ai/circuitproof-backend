@@ -43,6 +43,15 @@ Tick **"Also place & route the PCB"** in the studio (or call `POST /api/pcb`, or
 - **Checking**: every pad, track, via, hole and the board edge is checked on exact geometry; anything that would
   break clearance is removed and reported as unrouted, so the board file is DRC-clean by construction. When
   `kicad-cli` is installed, KiCad's own DRC runs on the result too.
+- **Layer count, chosen like a designer would**: Auto tries the simplest board first. When every track fits on
+  the top layer, the bottom is left as one unbroken ground plane (1-2 layer boards cost the same at JLCPCB, and a
+  solid ground under an ESP32 is what Espressif recommends); otherwise 2 layers; 4 layers (signals outside, a
+  GND plane and the main supply plane inside) when 2 layers cannot route the board completely or a fast net is at
+  risk. The report says why. 1 layer (single-sided, no vias, top copper only) is available on request.
+- **Fabrication review**: a clean-up pass removes what a PCB reviewer would circle: duplicate and doubled-back
+  tracks, dangling stubs, redundant loops, acute (acid-trap) corners where there is room. Every board is then
+  checked against JLCPCB's standard limits (track, clearance, drill, annular ring, hole and copper to edge, size)
+  and the report gives a "ready to order" verdict.
 - **Compact boards**: radio modules sit with their antenna at the board edge and the antenna clearance area hanging
   past it (Espressif's recommended layout), so a 48 mm wide keep-out no longer sets the board size: the ESP32
   examples shrink by about 60% (63 x 69 mm to 52 x 32 mm).

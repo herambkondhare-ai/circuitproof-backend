@@ -30,10 +30,11 @@ from design import is_ground_net, rail_voltage
 from footprints import FootprintLibrary, Footprint
 from generator import QStr, dump_sexpr, parse_sexpr
 from pcb_geometry import Capsule, Circle, Copper, CopperIndex, Rect, distance
-from pcb_pour import compute_pour, pour_violations
+from pcb_pour import compute_pour, inner_plane, pour_violations
 from pcb_silk import generated_silk, place_board_name, place_labels
 from pcb_ground import add_ground_vias, plane_groups, restore_all, restore_chains, take_ground_tracks
 from pcb_si import analyze as si_review
+from pcb_dfm import audit_tracks, clean_tracks, fab_check, summarize as dfm_summary
 import pcb_pour
 
 
@@ -55,6 +56,8 @@ class Rules:
     mounting_holes: bool = True
     ground_plane: bool = True    # fill the GND pour on both layers (needs shapely) and add stitching vias
     bottom_cost: float = 2.5     # router cost of bottom-layer track vs top: keeps the bottom ground plane whole
+    layers: int = 0              # copper layers: 0 = choose (simplest that works), 1 single-sided, 2, or 4
+    top_only: bool = False       # 2 layers with every track on top: the bottom stays an unbroken ground plane
     fast_spacing: float = 0.3    # extra mm other nets keep from clock / high-speed tracks (crosstalk)
     route_time_s: float = 20.0
     seed: int = 7
@@ -957,6 +960,9 @@ class Router:
             if cu.kind == "pad" and len(cu.layers) == 1:
                 win = self._window(cu.shape.bbox(), self.rules.via_size / 2)
                 self.no_via[win[0]:win[1], win[2]:win[3]] |= self._dist(cu.shape, win) < self.rules.via_size / 2 + 0.05
+        if self.rules.top_only or self.rules.layers == 1:     # every track on top, no routing vias
+            self.tgrid[1][:] = -1
+            self.no_via[:] = True
         self.static_t, self.static_v = self.tgrid.copy(), self.vgrid.copy()
         self.static_index = self.index
         self.index = CopperIndex()
@@ -1249,9 +1255,10 @@ RIPUP_PATIENCE = 12      # rip-up passes without a better result before giving u
 RESTART_PATIENCE = 2     # fresh orders without a better result before giving up altogether
 
 
-def _route_with_ripup(router, order, nets, span, deadline):
+def _route_with_ripup(router, order, nets, span, deadline, soft=()):
     """Route every net, then rip up and reroute around failures. Returns ((score, tracks, vias, failed), passes)."""
-    failed = router.route(order, deadline)
+    # soft nets (GND with a plane coming) may stay unfinished: the plane joins them, and its check decides
+    failed = {n: f for n, f in router.route(order, deadline).items() if n not in soft}
     best = (sum(failed.values()), list(router.tracks), list(router.vias), dict(failed))
     rips, passes, last_gain = {}, 1, 1
     while failed and time.monotonic() < deadline - 1:
@@ -1265,7 +1272,7 @@ def _route_with_ripup(router, order, nets, span, deadline):
         for n in [name, *victims]:
             failed.pop(n, None)
             _, f = router.route_net(n, deadline)
-            if f:
+            if f and n not in soft:
                 failed[n] = f
         score = sum(failed.values())
         if score < best[0]:
@@ -1274,7 +1281,7 @@ def _route_with_ripup(router, order, nets, span, deadline):
         elif score > best[0] + 3:  # wandered off: go back to the best board so far
             router.tracks, router.vias = list(best[1]), list(best[2])
             router.rebuild()
-            failed = _failures(router, nets)
+            failed = {n: f for n, f in _failures(router, nets).items() if n not in soft}
     return best, passes
 
 
@@ -1435,7 +1442,8 @@ def _place_and_route(parts, nets, rules, profile, deadline, skip=()):
     router.reset()
     best, attempts, stale = None, 0, 0
     while True:
-        result, n = _route_with_ripup(router, order, nets, span, deadline)
+        soft = _soft_nets(nets, rules)
+        result, n = _route_with_ripup(router, order, nets, span, deadline, soft)
         attempts += n
         if best is None or result[0] < best[0]:
             best, stale = result, 0
@@ -1450,8 +1458,31 @@ def _place_and_route(parts, nets, rules, profile, deadline, skip=()):
         order = [x for x in order if x in failed] + rest
         router.tracks, router.vias = [], []
         router.rebuild()
+    # GND links the router left open: one short, dedicated rip-up pass (a crowded ground pin may need its neighbours
+    # moved); whatever stays open is left to the plane, whose connectivity check has the last word
+    soft = _soft_nets(nets, rules)
+    if soft and best is not None:
+        router.tracks, router.vias = list(best[1]), list(best[2])
+        router.rebuild()
+        before = _failures(router, nets)
+        open_soft = [n for n in before if n in soft]
+        if open_soft:
+            router.remove_nets(open_soft)
+            extra, n2 = _route_with_ripup(router, open_soft, nets, span, time.monotonic() + 4.0)
+            attempts += n2
+            hard_after = sum(f for k, f in extra[3].items() if k not in soft)
+            if extra[0] < sum(before.values()) and hard_after <= best[0]:
+                best = (hard_after, extra[1], extra[2], {k: f for k, f in extra[3].items() if k not in soft})
     return {"pos": {p.ref: (p.x, p.y, p.rot, p.edge) for p in parts.values()}, "router": router, "board": board,
             "holes": holes, "best": best, "attempts": attempts}
+
+
+def _soft_nets(nets, rules):
+    """Nets the router may leave unfinished: GND, when every track is on top and the whole bottom becomes the
+    ground plane (each GND pad then gets its own via). Elsewhere GND is fought for like any net."""
+    if rules.top_only and rules.ground_plane and pcb_pour.HAVE_SHAPELY:
+        return {x for x in nets if is_ground_net(x)}
+    return set()
 
 
 def _layout(parts, nets, rules, t0, skip=()):
@@ -1467,7 +1498,10 @@ def _layout(parts, nets, rules, t0, skip=()):
         if k and t0 + 2 * rules.route_time_s - now < min(5.0, rules.route_time_s / 2):
             break                        # no time left for another placement
         end = min(now + rules.route_time_s, t0 + 2 * rules.route_time_s)
-        strict = rules.bottom_cost > 1.0 or rules.fast_spacing > 0
+        # relaxing only helps where the preferences apply: bottom-layer cost needs a routable bottom layer,
+        # the extra spacing needs fast nets
+        strict = (rules.bottom_cost > 1.0 and not rules.top_only and rules.layers != 1) or \
+            (rules.fast_spacing > 0 and any(is_fast_net(n) for n in nets))
         # signal-integrity rules (bottom layer costly, fast nets spaced) first, with half the time; a dense board
         # that cannot route completely that way is routed again without them: a connected board comes first
         tries = [(rules, now + (end - now) / 2 if strict else end)]
@@ -1494,6 +1528,43 @@ def _layout(parts, nets, rules, t0, skip=()):
     return best_layout
 
 
+def _pour_layers(rules):
+    return ("F.Cu",) if rules.layers == 1 else ("F.Cu", "B.Cu")
+
+
+def _all_planes(pour, net):
+    """Plane pieces of `net` on every layer (outer pour + inner planes), for connectivity."""
+    if pour is None:
+        return None
+    out = dict(pour.layers)
+    for L, (n, polys) in (getattr(pour, "inner", None) or {}).items():
+        if n == net:
+            out[L] = polys
+    return out
+
+
+def _missing_links(parts, nets, router, gnd):
+    """Connections still missing on a finished router, counting GND/power joined through their planes."""
+    groups = connectivity(router)
+    pour = getattr(router, "pour", None)
+    if gnd and pour is not None:
+        groups[gnd] = plane_groups(router, pour, router.net_ids[gnd], polygons=_all_planes(pour, gnd))
+    pp = getattr(router, "power_plane", None)
+    if pp and pour is not None and (pour.inner or {}).get("In2.Cu"):
+        groups[pp] = plane_groups(router, None, router.net_ids[pp], polygons={"In2.Cu": pour.inner["In2.Cu"][1]})
+    return sum(max(len(groups.get(n, [])) - 1, 0) for n in nets)
+
+
+def power_plane_net(router, parts, gnd):
+    """The supply with the most pads (the main rail): it gets the 4-layer board's second inner plane."""
+    counts = {}
+    for p in parts.values():
+        for n in p.pad_net.values():
+            if n and n != gnd and is_supply(n) and not is_ground_net(n):
+                counts[n] = counts.get(n, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
 def _finish(parts, nets, rules, lay, gnd, plane_mode, notes):
     """The ground, then widen supplies and clean up. With plane_mode: a via from every SMD GND pad into the plane,
     a short track for pins the plane cannot reach, and a check that the plane joins every GND pad (None when it
@@ -1508,16 +1579,34 @@ def _finish(parts, nets, rules, lay, gnd, plane_mode, notes):
         # reach a pad, or all of them if that is still not enough
         gid = router.net_ids[gnd]
         saved = take_ground_tracks(router, gid)
-        gnd_vias, _ = add_ground_vias(router, parts, rules, gid)
-        trial = compute_pour(router, parts, board, holes, rules, gnd, stitch=False)
+        if rules.layers != 1:                   # single-sided: no vias, the top pour has to reach the pads
+            gnd_vias, _ = add_ground_vias(router, parts, rules, gid)
+        trial = compute_pour(router, parts, board, holes, rules, gnd, stitch=False, layers=_pour_layers(rules))
         groups = plane_groups(router, trial, gid) if trial is not None else [[0], [1]]
         if len(groups) > 1 and trial is not None:
             restore_chains(router, gid, saved, groups)
-            groups = plane_groups(router, compute_pour(router, parts, board, holes, rules, gnd, stitch=False), gid)
+            groups = plane_groups(router, compute_pour(router, parts, board, holes, rules, gnd, stitch=False,
+                                                       layers=_pour_layers(rules)), gid)
         if len(groups) > 1:
             restore_all(router, saved)
             plane_mode = False
             notes.append("GND kept as routed tracks (under the plane): the plane alone could not reach every GND pad.")
+    router.power_plane = None
+    if rules.layers == 4:                       # inner layer 2: the main supply as a plane, pads via down to it
+        pwr = power_plane_net(router, parts, gnd)
+        if pwr:
+            pid = router.net_ids[pwr]
+            psaved = take_ground_tracks(router, pid)
+            add_ground_vias(router, parts, rules, pid)
+            plane = inner_plane(router, board, holes, rules, pwr, "In2.Cu")
+            pg = plane_groups(router, None, pid, polygons={"In2.Cu": plane}) if plane else [[0], [1]]
+            if len(pg) > 1 and plane:
+                restore_chains(router, pid, psaved, pg)
+                plane = inner_plane(router, board, holes, rules, pwr, "In2.Cu")
+                pg = plane_groups(router, None, pid, polygons={"In2.Cu": plane}) if plane else [[0], [1]]
+            if len(pg) > 1:
+                restore_all(router, psaved)
+            router.power_plane = pwr
     widened = widen_supplies(router, rules)
     # safety net: remove anything the exact check does not accept
     removed = 0
@@ -1527,10 +1616,17 @@ def _finish(parts, nets, rules, lay, gnd, plane_mode, notes):
                 router.index.remove(cu)
                 (router.tracks if cu.kind == "track" else router.vias).remove(cu.item)
                 removed += 1
+    router.cleanup = clean_tracks(router)        # duplicates, doubled-back tracks, stubs, loops, acute corners
     leftovers = drc(router, rules)
     router.pour = None
     if gnd and rules.ground_plane:
-        pour = compute_pour(router, parts, board, holes, rules, gnd)
+        pour = compute_pour(router, parts, board, holes, rules, gnd, stitch=rules.layers != 1,
+                            layers=_pour_layers(rules))
+        if pour is not None and rules.layers == 4:      # the inner planes, filled around every other-net hole
+            pour.inner = {"In1.Cu": (gnd, inner_plane(router, board, holes, rules, gnd, "In1.Cu"))}
+            if router.power_plane:
+                pour.inner["In2.Cu"] = (router.power_plane,
+                                        inner_plane(router, board, holes, rules, router.power_plane, "In2.Cu"))
         problems = pour_violations(pour, router, rules)
         if pour is not None and problems:        # never ship a plane we cannot vouch for
             if plane_mode:
@@ -1547,7 +1643,7 @@ def _finish(parts, nets, rules, lay, gnd, plane_mode, notes):
                 return None
             notes.append("Ground plane left unfilled (install shapely to fill it); press B in KiCad to fill it.")
         router.pour = pour
-        if plane_mode and len(plane_groups(router, pour, router.net_ids[gnd])) > 1:
+        if plane_mode and len(plane_groups(router, pour, router.net_ids[gnd], polygons=_all_planes(pour, gnd))) > 1:
             return None
         leftovers = drc(router, rules)
     return router, board, holes, removed, leftovers, widened, attempts, lay, gnd_vias, plane_mode
@@ -1565,21 +1661,65 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
             if sum(1 for p in parts.values() for v in p.pad_net.values() if v == n) >= 1}
 
     gnd = next((n for n in nets if is_ground_net(n)), None)
-    plane_mode = bool(gnd and rules.ground_plane and pcb_pour.HAVE_SHAPELY)
-    lay = _layout(parts, nets, rules, t0)
-    if lay.get("relaxed"):
-        notes.append("Routed without the signal-integrity preferences (bottom-layer cost, extra spacing for fast "
-                     "nets): the board could not be completed with them.")
-    result = _finish(parts, nets, rules, lay, gnd, plane_mode=plane_mode, notes=notes)
-    if result is None:                  # the finished plane failed its checks: GND as routed tracks
-        router = lay["router"]
-        notes.append("GND kept as routed tracks: the computed plane failed its checks.")
-        result = _finish(parts, nets, rules, lay, gnd, plane_mode=False, notes=notes)
+    base_notes = list(notes)
+
+    def attempt(r):
+        """One complete layout with rules r: (result tuple, notes, layout, missing links, SI review)."""
+        nts = list(base_notes)
+        plane_mode = bool(gnd and r.ground_plane and pcb_pour.HAVE_SHAPELY)
+        lay = _layout(parts, nets, r, time.monotonic())
+        if lay.get("relaxed"):
+            nts.append("Routed without the signal-integrity preferences (bottom-layer cost, extra spacing for "
+                       "fast nets): the board could not be completed with them.")
+        res = _finish(parts, nets, r, lay, gnd, plane_mode=plane_mode, notes=nts)
+        if res is None:                 # the finished plane failed its checks: GND as routed tracks
+            nts.append("GND kept as routed tracks: the computed plane failed its checks.")
+            res = _finish(parts, nets, r, lay, gnd, plane_mode=False, notes=nts)
+        missing = _missing_links(parts, nets, res[0], gnd)
+        return res, nts, lay, missing, si_review(res[0], gnd)
+
+    # how many layers: the simplest board that routes completely and cleanly (a PCB designer's first question)
+    if rules.layers in (1, 2, 4):
+        chosen_rules = rules
+        res, notes, lay, missing, si = attempt(rules)
+        reason = {1: "single-sided, as requested", 2: "2 layers, as requested", 4: "4 layers, as requested"}[rules.layers]
+        if rules.top_only and rules.layers == 2:
+            reason = "every track on top, bottom left as an unbroken ground plane, as requested"
+    else:
+        tried = []
+        budget_end = time.monotonic() + 3 * rules.route_time_s      # the whole choice, all attempts together
+        ladder = [(replace(rules, layers=2, top_only=True, route_time_s=max(4.0, rules.route_time_s / 3)),
+                   "simple board: every track fits on the top layer, so the bottom is left as one unbroken ground "
+                   "plane (the cheapest board, and the best return path for every signal)"),
+                  (replace(rules, layers=2, top_only=False),
+                   "2 layers: the tracks need both sides; the ground plane fills what is left"),
+                  (replace(rules, layers=4, top_only=False),
+                   "4 layers: signals on the outside, a solid ground plane (inner 1) and the main supply plane "
+                   "(inner 2) inside, because 2 layers could not route it completely or cleanly")]
+        for k, (r, why) in enumerate(ladder):
+            if k and time.monotonic() > budget_end:
+                break                                  # out of time: keep the best board so far
+            res, nts, lay, missing, si = attempt(r)
+            tried.append((missing, k, r, why, res, nts, lay, si))
+            fast_risk = bool(si.get("risks")) and bool(si.get("fast_nets"))
+            if missing == 0 and (k == 0 or not fast_risk or k == len(ladder) - 1):
+                break
+        missing, k, chosen_rules, reason, res, notes, lay, si = min(tried, key=lambda t: (t[0], t[1]))
+        for p in parts.values():                       # every attempt has its own router: restore its placement
+            p.x, p.y, p.rot, p.edge = lay["pos"][p.ref]
+            p.placed = True
+        notes.append(f"Layers: {reason}.")
+    rules = chosen_rules
+    result = res
     router, board, holes, removed, leftovers, widened, attempts, best_layout, gnd_vias, plane_ok = result
+    router.layer_reason = reason
     router.labels = place_labels(parts, board, holes, [v["at"] for v in router.vias], notes)
     groups = connectivity(router)
     if gnd and router.pour is not None:              # GND pads joined through the plane count as connected
-        groups[gnd] = plane_groups(router, router.pour, router.net_ids[gnd])
+        groups[gnd] = plane_groups(router, router.pour, router.net_ids[gnd], polygons=_all_planes(router.pour, gnd))
+    pp = getattr(router, "power_plane", None)
+    if pp and router.pour is not None and getattr(router.pour, "inner", {}).get("In2.Cu"):
+        groups[pp] = plane_groups(router, None, router.net_ids[pp], polygons={"In2.Cu": router.pour.inner["In2.Cu"][1]})
     unrouted = []
     for name in nets:
         g = groups.get(name, [])
@@ -1590,11 +1730,14 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
                       for n in nets)
     missing = sum(u["missing_links"] for u in unrouted)
 
+    quality = {k: v for k, v in dfm_summary(audit_tracks(router)).items() if k != "fragment"}
     write_kicad_pcb(out_path, project, parts, router, board, holes, rules, fplib)
     svg = render_svg(parts, router, board, holes, groups)
     stats = {
         "board_mm": [round(board[2] - board[0], 2), round(board[3] - board[1], 2)],
-        "layers": 2, "components": len(parts), "nets": len(nets),
+        "layers": rules.layers or 2, "top_only": bool(rules.top_only), "layer_reason": reason,
+        "power_plane": getattr(router, "power_plane", None),
+        "components": len(parts), "nets": len(nets),
         "connections": total_links, "routed": total_links - missing, "unrouted": missing,
         "completion_pct": round(100.0 * (total_links - missing) / total_links, 1) if total_links else 100.0,
         "tracks": len(router.tracks), "vias": len(router.vias), "widened_supply_tracks": widened,
@@ -1607,6 +1750,8 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
                           "area_mm2": router.pour.area_mm2} if router.pour else
                          {"net": gnd, "filled": False} if gnd else None),
         "signal_integrity": si_review(router, gnd),
+        "track_quality": {"cleaned": getattr(router, "cleanup", {}), "remaining": quality},
+        "fabrication": fab_check(router, parts, board, holes, rules.layers or 2, quality),
         "routing_passes": attempts, "seconds": round(time.monotonic() - t0, 1),
         "placement_profile": best_layout["profile"],
         "footprints": {"library": sum(p.fp.source == "library" for p in parts.values()),
@@ -1870,7 +2015,9 @@ def write_kicad_pcb(path, project, parts, router, board, holes, rules, fplib=Non
     version = max([20240108] + [p.fp.version for p in parts.values()])  # never older than a library footprint
     out = ["(kicad_pcb", f"  (version {version})", '  (generator "circuitproof")', '  (generator_version "2.1")',
            "  (general", "    (thickness 1.6)", "    (legacy_teardrops no)", "  )", '  (paper "A4")',
-           f'  (title_block (title {_q(project)}) (company "Generated by CircuitProof"))', LAYERS,
+           f'  (title_block (title {_q(project)}) (company "Generated by CircuitProof"))',
+           LAYERS.replace('    (0 "F.Cu" signal)\n', '    (0 "F.Cu" signal)\n    (1 "In1.Cu" power)\n    (2 "In2.Cu" power)\n')
+           if rules.layers == 4 else LAYERS,
            "  (setup", "    (pad_to_mask_clearance 0)", "    (allow_soldermask_bridges_in_footprints no)", "  )",
            '  (net 0 "")']
     for i in sorted(names):
@@ -1908,10 +2055,13 @@ def write_kicad_pcb(path, project, parts, router, board, holes, rules, fplib=Non
         e = rules.edge_clearance
         # filled: the GND plane on both layers, solid pad connection, fill computed by pcb_pour (KiCad 9's CLI cannot
         # refill zones). Unfilled fallback: the old bottom-layer outline only, filled by pressing B in KiCad.
-        for layer in (("F.Cu", "B.Cu") if pour else ("B.Cu",)):
-            fills = pour.layers.get(layer, []) if pour else []
-            zone = [f"  (zone (net {router.net_ids[gnd]}) (net_name {_q(gnd)}) (layer {_q(layer)}) (uuid {_u()}) "
-                    f"(name \"{gnd} plane\") (hatch edge 0.5)",
+        planes = [(layer, gnd, pour.layers.get(layer, [])) for layer in pour.layers] if pour else \
+            [(L, gnd, []) for L in (("F.Cu",) if rules.layers == 1 else ("B.Cu",))]
+        if pour is not None:
+            planes += [(L, n, polys) for L, (n, polys) in sorted((pour.inner or {}).items())]
+        for layer, pnet, fills in planes:
+            zone = [f"  (zone (net {router.net_ids[pnet]}) (net_name {_q(pnet)}) (layer {_q(layer)}) (uuid {_u()}) "
+                    f"(name \"{pnet} plane\") (hatch edge 0.5)",
                     f"    (connect_pads {'yes ' if pour else ''}(clearance {_n(rules.clearance + 0.1)}))",
                     "    (min_thickness 0.25) (filled_areas_thickness no)",
                     f"    (fill {'yes ' if fills else ''}(thermal_gap 0.5) (thermal_bridge_width 0.5) (island_removal_mode 0))",

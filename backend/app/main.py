@@ -192,6 +192,9 @@ class PcbOptions(BaseModel):
     via_drill: Optional[float] = None
     mounting_holes: Optional[bool] = None
     route_time_s: Optional[float] = None
+    layers: Optional[str] = Field(None, pattern=r"^(auto|1|2|4|top)$",
+                                  description="auto (simplest that routes cleanly), 1, 2, 4, or top (2 layers, "
+                                              "every track on top)")
 
 
 class PromptGenRequest(BaseModel):
@@ -682,8 +685,9 @@ def scan_dir(req: ScanRequest, request: Request):
 # ------------------------------------------------------------------ PCB layout
 def run_pcb(netlist, name, options=None):
     opts = options.model_dump(exclude_none=True) if hasattr(options, "model_dump") else dict(options or {})
-    if settings.PUBLIC:  # routing time is CPU time on a shared server
-        opts["route_time_s"] = min(float(opts.get("route_time_s") or 20), 25)
+    if settings.PUBLIC:  # routing time is CPU time on a shared server; "auto" layers may try up to 3 layouts
+        cap = 12 if str(opts.get("layers", "auto")) == "auto" else 25
+        opts["route_time_s"] = min(float(opts.get("route_time_s") or cap), cap)
     cli = None
     if kicad_cli_available():
         cli = find_kicad_cli()
