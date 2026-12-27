@@ -64,6 +64,12 @@ class Footprint:
     # Copper-free rectangles (x0, y0, x1, y1), footprint-local mm: no copper on any layer and no other parts
     # (e.g. the PCB-antenna area of an ESP32 module). The courtyard always contains them.
     keepouts: list = field(default_factory=list)
+    # mm of the courtyard allowed past the board edge on edge_side (0 = none). Set for radio modules whose
+    # footprint courtyard includes the antenna clearance area: Espressif's recommended layout puts the antenna at or
+    # beyond the board edge, so that area is off the board and need not make the board bigger. `courtyard` and
+    # `keepouts` then cover only the on-board part; `full_courtyard` keeps the original.
+    overhang: float = 0.0
+    full_courtyard: tuple = None
 
     def pad_numbers(self):
         return {p.num for p in self.pads if p.num}
@@ -232,7 +238,72 @@ def annotate(fp):
         fp.edge_side = _far_side(fp)
     for k in fp.keepouts:
         fp.courtyard = tuple(round(v, 3) for v in _union(fp.courtyard, k))
+    if is_rf and fp.edge_side and fp.keepouts and not fp.overhang:
+        _antenna_off_board(fp)
     return fp
+
+
+ANTENNA_EDGE_GAP = 1.0     # board edge at least this far beyond the module's pads when its antenna overhangs
+
+
+def _antenna_off_board(fp):
+    """Let the antenna end of a radio module hang past the board edge (Espressif's preferred placement): the board
+    edge goes where the antenna keep-out begins, but never closer than ANTENNA_EDGE_GAP to a pad. The courtyard and
+    keep-outs are cut back to what stays on the board; the full courtyard is kept in fp.full_courtyard."""
+    side = fp.edge_side
+    smd = [p for p in fp.pads if p.kind != "np_thru_hole"]
+    if not smd or side not in ("top", "bottom", "left", "right"):
+        return
+    px0, py0, px1, py1 = pad_bbox(smd)
+    X0, Y0, X1, Y1 = fp.courtyard
+    # inner boundary of the antenna keep-out (towards the pads), and the limit set by the pads
+    if side == "top":
+        line = min(max(k[3] for k in fp.keepouts), py0 - ANTENNA_EDGE_GAP)
+        over, keep = line - Y0, lambda b: (b[0], max(b[1], line), b[2], b[3])
+    elif side == "bottom":
+        line = max(min(k[1] for k in fp.keepouts), py1 + ANTENNA_EDGE_GAP)
+        over, keep = Y1 - line, lambda b: (b[0], b[1], b[2], min(b[3], line))
+    elif side == "left":
+        line = min(max(k[2] for k in fp.keepouts), px0 - ANTENNA_EDGE_GAP)
+        over, keep = line - X0, lambda b: (max(b[0], line), b[1], b[2], b[3])
+    else:
+        line = max(min(k[0] for k in fp.keepouts), px1 + ANTENNA_EDGE_GAP)
+        over, keep = X1 - line, lambda b: (b[0], b[1], min(b[2], line), b[3])
+    if over < 3.0:                               # nothing worth hanging off the board
+        return
+    # on-board courtyard: the module body (pads + 0.25 mm, the library's own courtyard outline where present),
+    # plus whatever part of a keep-out stays on the board
+    body = (px0 - 0.25, py0 - 0.25, px1 + 0.25, py1 + 0.25)
+    on_board = {"top": lambda b: b[3] > line + 1e-6, "bottom": lambda b: b[1] < line - 1e-6,
+                "left": lambda b: b[2] > line + 1e-6, "right": lambda b: b[0] < line - 1e-6}[side]
+    for seg in _courtyard_segments(fp):
+        b = keep(seg)
+        if b[0] <= b[2] and b[1] <= b[3] and on_board(seg):   # lines lying on the cut itself do not count
+            body = _union(body, b)
+    kept = [keep(k) for k in fp.keepouts]
+    kept = [k for k in kept if k[2] - k[0] > 0.05 and k[3] - k[1] > 0.05]
+    for k in kept:
+        body = _union(body, k)
+    fp.full_courtyard = fp.courtyard
+    fp.courtyard = tuple(round(v, 3) for v in keep(body))
+    fp.keepouts = kept
+    fp.overhang = round(over, 3)
+
+
+def _courtyard_segments(fp):
+    """Bounding boxes of the library footprint's F.CrtYd lines (empty for generated footprints)."""
+    out = []
+    for c in fp.sexpr or []:
+        if not (isinstance(c, list) and c and str(c[0]) in ("fp_line", "fp_rect")):
+            continue
+        layer = next((x for x in c if isinstance(x, list) and x and x[0] == "layer"), None)
+        if layer is None or str(layer[1]) != "F.CrtYd":
+            continue
+        pts = [(float(str(x[1])), float(str(x[2]))) for x in c if isinstance(x, list) and x and x[0] in ("start", "end")]
+        if len(pts) == 2:
+            out.append((min(pts[0][0], pts[1][0]), min(pts[0][1], pts[1][1]),
+                        max(pts[0][0], pts[1][0]), max(pts[0][1], pts[1][1])))
+    return out
 
 
 def pad_bbox(pads, margin=0.0):

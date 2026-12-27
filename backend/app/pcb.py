@@ -22,7 +22,7 @@ import random
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -32,6 +32,9 @@ from generator import QStr, dump_sexpr, parse_sexpr
 from pcb_geometry import Capsule, Circle, Copper, CopperIndex, Rect, distance
 from pcb_pour import compute_pour, pour_violations
 from pcb_silk import generated_silk, place_board_name, place_labels
+from pcb_ground import add_ground_vias, plane_groups, restore_all, restore_chains, take_ground_tracks
+from pcb_si import analyze as si_review
+import pcb_pour
 
 
 class PCBError(RuntimeError):
@@ -51,6 +54,8 @@ class Rules:
     ic_gap: float = 3.0          # fan-out room around ICs and connectors
     mounting_holes: bool = True
     ground_plane: bool = True    # fill the GND pour on both layers (needs shapely) and add stitching vias
+    bottom_cost: float = 2.5     # router cost of bottom-layer track vs top: keeps the bottom ground plane whole
+    fast_spacing: float = 0.3    # extra mm other nets keep from clock / high-speed tracks (crosstalk)
     route_time_s: float = 20.0
     seed: int = 7
 
@@ -195,6 +200,17 @@ class Part:
         pts = [self.xform(x, y, rot, at) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
         xs, ys = [p[0] for p in pts], [p[1] for p in pts]
         return (min(xs) - gap, min(ys) - gap, max(xs) + gap, max(ys) + gap)
+
+
+_FAST = re.compile(r"(^|[_/\-\s])(S?CLK|SCK|SCLK|MCLK|BCLK|LRCLK|WCLK|PCLK|XTAL\w*|OSC\w*|XIN|XOUT|X[12]|"
+                   r"USB_?D[PMN+\-]?|D[+\-]|DP|DM|MOSI|MISO|COPI|CIPO|SDIO\w*|QSPI\w*|SPI_?\w*|RMII\w*|"
+                   r"ETH\w*|HDMI\w*|LVDS\w*|MIPI\w*)($|[_/\-\s\d])", re.I)
+
+
+def is_fast_net(name):
+    """Clock, oscillator and high-speed nets (SPI, USB, SDIO, Ethernet...): routed first, with extra spacing.
+    I2C (SCL/SDA, at most 1 MHz) and UART are not."""
+    return bool(_FAST.search(name or "")) and not re.search(r"I2C|SCL|SDA", name or "", re.I)
 
 
 def _overlap(a, b):
@@ -802,6 +818,7 @@ class Router:
         self.parts, self.rules, self.board, self.holes = parts, rules, board, holes
         self.net_ids = {n: i + 1 for i, n in enumerate(sorted(nets))}
         self.nets = nets
+        self.fast_ids = {self.net_ids[n] for n in nets if is_fast_net(n)}
         g = rules.grid
         self.x0, self.y0, self.x1, self.y1 = board
         self.nx = int(math.ceil((self.x1 - self.x0) / g)) + 1
@@ -848,6 +865,8 @@ class Router:
         R = self.rules
         m = 0.04                                         # grid discretisation margin
         rt = R.clearance + R.track / 2 + m               # where another net's track centre may not go
+        if cu.kind == "track" and cu.net in self.fast_ids:
+            rt += R.fast_spacing                          # clock / high-speed track: keep neighbours further off
         rv = R.clearance + R.via_size / 2 + m            # where another net's via centre may not go
         layers = self.LAYERS if cu.kind == "hole" else cu.layers
         for L in layers:
@@ -1054,6 +1073,7 @@ class Router:
         nx, N = self.nx, self.N
         g = self.rules.grid
         VIA = 2.0 / g                     # a via costs like 2 mm of track
+        bottom = max(1.0, self.rules.bottom_cost)   # every bottom-layer track cuts the ground plane under it
         INF = float("inf")
         dist = {}
         prev = {}
@@ -1104,6 +1124,8 @@ class Router:
                     step *= 1.1
                 elif (dy != 0) != (pref[li] == 1):
                     step *= 1.4
+                if li == 1:
+                    step *= bottom
                 if penalty is not None and penalty[li][c2]:
                     step += 6.0
                 k2 = li * N + c2
@@ -1380,7 +1402,7 @@ PLACEMENT_PROFILES = (
 )
 
 
-def _place_and_route(parts, nets, rules, profile, deadline):
+def _place_and_route(parts, nets, rules, profile, deadline, skip=()):
     """Place with one profile, draw the outline and holes, route. Returns the layout (positions, router...)."""
     placer = Placer(parts, rules)
     for k, v in profile.items():
@@ -1408,7 +1430,8 @@ def _place_and_route(parts, nets, rules, profile, deadline):
         return (max(x for x, _ in pts) - min(x for x, _ in pts)) + (max(y for _, y in pts) - min(y for _, y in pts))
     signal = sorted([n for n in nets if not is_supply(n)], key=span)
     supply = sorted([n for n in nets if is_supply(n)], key=lambda n: (is_ground_net(n), span(n)))
-    order = signal + supply
+    signal = [n for n in signal if is_fast_net(n)] + [n for n in signal if not is_fast_net(n)]   # fast nets first
+    order = [n for n in signal + supply if n not in skip]     # skipped nets (GND with a plane) are not routed
     router.reset()
     best, attempts, stale = None, 0, 0
     while True:
@@ -1431,17 +1454,8 @@ def _place_and_route(parts, nets, rules, profile, deadline):
             "holes": holes, "best": best, "attempts": attempts}
 
 
-def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=None, explicit_footprints=None):
-    """Returns a result dict (see bottom). Raises PCBError when nothing sensible can be made."""
-    rules = rules or Rules()
-    fplib = fplib or FootprintLibrary()
-    t0 = time.monotonic()
-    parts, notes = build_parts(netlist, fplib, explicit_footprints)
-    if not parts:
-        raise PCBError("The design has no parts to put on a board")
-    nets = {n: c for n, c in netlist["nets"].items()
-            if sum(1 for p in parts.values() for v in p.pad_net.values() if v == n) >= 1}
-
+def _layout(parts, nets, rules, t0, skip=()):
+    """Placement + routing with each placement profile until one routes completely; the best layout."""
     # placement + routing; when the board does not route completely, place again with more room around the
     # decoupling caps (then the classic ring placement) and keep the best result: completeness comes first
     best_layout = None
@@ -1452,21 +1466,58 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
         now = time.monotonic()
         if k and t0 + 2 * rules.route_time_s - now < min(5.0, rules.route_time_s / 2):
             break                        # no time left for another placement
-        lay = _place_and_route(parts, nets, rules, profile, min(now + rules.route_time_s,
-                                                                t0 + 2 * rules.route_time_s))
-        lay["profile"] = k
-        if best_layout is None or lay["best"][0] < best_layout["best"][0]:
-            best_layout = lay
+        end = min(now + rules.route_time_s, t0 + 2 * rules.route_time_s)
+        strict = rules.bottom_cost > 1.0 or rules.fast_spacing > 0
+        # signal-integrity rules (bottom layer costly, fast nets spaced) first, with half the time; a dense board
+        # that cannot route completely that way is routed again without them: a connected board comes first
+        tries = [(rules, now + (end - now) / 2 if strict else end)]
+        if strict:
+            tries.append((replace(rules, bottom_cost=1.0, fast_spacing=0.0), end))
+        for r_, dl in tries:
+            for p in parts.values():
+                p.x = p.y = 0.0
+                p.rot, p.placed, p.edge = 0, False, None
+            lay = _place_and_route(parts, nets, r_, profile, dl, skip)
+            lay["profile"], lay["relaxed"] = k, r_ is not rules
+            if best_layout is None or lay["best"][0] < best_layout["best"][0]:
+                best_layout = lay
+            if lay["best"][0] == 0:
+                break
         if best_layout["best"][0] == 0:
             break
     for p in parts.values():
         p.x, p.y, p.rot, p.edge = best_layout["pos"][p.ref]
         p.placed = True
-    router, board, holes, best = best_layout["router"], best_layout["board"], best_layout["holes"], best_layout["best"]
-    attempts = best_layout["attempts"]
+    router, best = best_layout["router"], best_layout["best"]
     router.tracks, router.vias = list(best[1]), list(best[2])
     router.rebuild()
+    return best_layout
 
+
+def _finish(parts, nets, rules, lay, gnd, plane_mode, notes):
+    """The ground, then widen supplies and clean up. With plane_mode: a via from every SMD GND pad into the plane,
+    a short track for pins the plane cannot reach, and a check that the plane joins every GND pad (None when it
+    does not: the caller then routes GND as tracks). Ground goes first: widened supply tracks next to a ground pin
+    (VDD/VSS pairs on MCUs) would otherwise take its only way out."""
+    router, board, holes = lay["router"], lay["board"], lay["holes"]
+    attempts = lay["attempts"]
+    gnd_vias, saved = 0, None
+    if plane_mode:
+        # GND was routed like any net (rip-up made room at crowded pins); now the plane takes over: drop those
+        # tracks, give every SMD GND pad its own via, and put original tracks back only where the plane cannot
+        # reach a pad, or all of them if that is still not enough
+        gid = router.net_ids[gnd]
+        saved = take_ground_tracks(router, gid)
+        gnd_vias, _ = add_ground_vias(router, parts, rules, gid)
+        trial = compute_pour(router, parts, board, holes, rules, gnd, stitch=False)
+        groups = plane_groups(router, trial, gid) if trial is not None else [[0], [1]]
+        if len(groups) > 1 and trial is not None:
+            restore_chains(router, gid, saved, groups)
+            groups = plane_groups(router, compute_pour(router, parts, board, holes, rules, gnd, stitch=False), gid)
+        if len(groups) > 1:
+            restore_all(router, saved)
+            plane_mode = False
+            notes.append("GND kept as routed tracks (under the plane): the plane alone could not reach every GND pad.")
     widened = widen_supplies(router, rules)
     # safety net: remove anything the exact check does not accept
     removed = 0
@@ -1478,11 +1529,12 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
                 removed += 1
     leftovers = drc(router, rules)
     router.pour = None
-    gnd = next((n for n in router.net_ids if is_ground_net(n)), None)
     if gnd and rules.ground_plane:
         pour = compute_pour(router, parts, board, holes, rules, gnd)
         problems = pour_violations(pour, router, rules)
-        if pour is not None and problems:        # never ship a plane we cannot vouch for: fall back to unfilled
+        if pour is not None and problems:        # never ship a plane we cannot vouch for
+            if plane_mode:
+                return None
             for x, y in pour.stitch:
                 v = next(v for v in router.vias if v["at"] == (x, y) and v["conn"] is None)
                 router.index.remove(v["cu"])
@@ -1491,10 +1543,43 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
                          "press B in KiCad to fill it.")
             pour = None
         elif pour is None:
+            if plane_mode:
+                return None
             notes.append("Ground plane left unfilled (install shapely to fill it); press B in KiCad to fill it.")
         router.pour = pour
+        if plane_mode and len(plane_groups(router, pour, router.net_ids[gnd])) > 1:
+            return None
+        leftovers = drc(router, rules)
+    return router, board, holes, removed, leftovers, widened, attempts, lay, gnd_vias, plane_mode
+
+
+def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=None, explicit_footprints=None):
+    """Returns a result dict (see bottom). Raises PCBError when nothing sensible can be made."""
+    rules = rules or Rules()
+    fplib = fplib or FootprintLibrary()
+    t0 = time.monotonic()
+    parts, notes = build_parts(netlist, fplib, explicit_footprints)
+    if not parts:
+        raise PCBError("The design has no parts to put on a board")
+    nets = {n: c for n, c in netlist["nets"].items()
+            if sum(1 for p in parts.values() for v in p.pad_net.values() if v == n) >= 1}
+
+    gnd = next((n for n in nets if is_ground_net(n)), None)
+    plane_mode = bool(gnd and rules.ground_plane and pcb_pour.HAVE_SHAPELY)
+    lay = _layout(parts, nets, rules, t0)
+    if lay.get("relaxed"):
+        notes.append("Routed without the signal-integrity preferences (bottom-layer cost, extra spacing for fast "
+                     "nets): the board could not be completed with them.")
+    result = _finish(parts, nets, rules, lay, gnd, plane_mode=plane_mode, notes=notes)
+    if result is None:                  # the finished plane failed its checks: GND as routed tracks
+        router = lay["router"]
+        notes.append("GND kept as routed tracks: the computed plane failed its checks.")
+        result = _finish(parts, nets, rules, lay, gnd, plane_mode=False, notes=notes)
+    router, board, holes, removed, leftovers, widened, attempts, best_layout, gnd_vias, plane_ok = result
     router.labels = place_labels(parts, board, holes, [v["at"] for v in router.vias], notes)
     groups = connectivity(router)
+    if gnd and router.pour is not None:              # GND pads joined through the plane count as connected
+        groups[gnd] = plane_groups(router, router.pour, router.net_ids[gnd])
     unrouted = []
     for name in nets:
         g = groups.get(name, [])
@@ -1516,8 +1601,12 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
         "track_length_mm": round(sum(math.dist(t["start"], t["end"]) for t in router.tracks), 1),
         "drc_violations": len(leftovers), "removed_for_clearance": removed,
         "ground_plane": ({"net": router.pour.net, "filled": True, "stitching_vias": len(router.pour.stitch),
+                          "pad_vias": gnd_vias, "gnd_as_tracks": not plane_ok,
+                          "gnd_track_mm": round(sum(math.dist(t["start"], t["end"]) for t in router.tracks
+                                                    if t["net"] == router.net_ids[gnd]), 1),
                           "area_mm2": router.pour.area_mm2} if router.pour else
                          {"net": gnd, "filled": False} if gnd else None),
+        "signal_integrity": si_review(router, gnd),
         "routing_passes": attempts, "seconds": round(time.monotonic() - t0, 1),
         "placement_profile": best_layout["profile"],
         "footprints": {"library": sum(p.fp.source == "library" for p in parts.values()),

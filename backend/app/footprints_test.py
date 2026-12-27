@@ -158,11 +158,17 @@ def test_modules():
     check(all(near(pad(e, str(i)).y, pad(e, "15").y) for i in range(15, 25)), "ESP32 pins 15-24 along the bottom")
     check(near(pad(e, "25").x, 8.75) and pad(e, "38").y < pad(e, "25").y, "ESP32 pins 25-38 up the right")
     check(pad(e, "39").w >= 4 and pad(e, "39").h >= 4, "ESP32 exposed ground pad")
-    w, h = size(e)
-    check(18 <= w <= 20.5 and 25.5 <= h <= 28, f"ESP32 courtyard ~18 x 25.5 + pads ({w:.2f} x {h:.2f})")
+    fx0, fy0, fx1, fy1 = e.full_courtyard or e.courtyard
+    w, h = fx1 - fx0, fy1 - fy0
+    check(18 <= w <= 20.5 and 25.5 <= h <= 28, f"ESP32 full courtyard ~18 x 25.5 + pads ({w:.2f} x {h:.2f})")
+    # the antenna hangs past the board edge: the on-board courtyard stops 1 mm beyond the pads
+    check(e.overhang > 3 and e.courtyard[1] > fy0, "ESP32 antenna end allowed off the board")
+    top_pad = min(p.y - p.h / 2 for p in e.pads if p.kind != "np_thru_hole")
+    check(e.courtyard[1] <= top_pad - 1.0 + 1e-6, "board edge at least 1 mm beyond the ESP32 pads")
     check(e.edge_side == "top" and len(e.keepouts) == 1, "ESP32 antenna end (top) faces the edge, keep-out set")
     k = e.keepouts[0]
-    check(contains(e.courtyard, k) and k[2] - k[0] >= 17.5 and k[3] - k[1] >= 6.0, f"antenna keep-out ~18 x 6.7 in courtyard {k}")
+    check(contains(e.courtyard, k) and k[2] - k[0] >= 17.5,
+          f"on-board part of the antenna keep-out spans the module, inside the courtyard {k}")
     check(all(not (k[0] < p.x < k[2] and k[1] < p.y < k[3]) for p in e.pads), "no pad inside the antenna keep-out")
     check(len(generate("RF_Module:ESP32-WROOM-32D").pads) == 39 and generate("RF_Module:ESP32-WROOM-32E").edge_side == "top",
           "WROOM-32D / 32E")
@@ -305,10 +311,13 @@ def test_library_annotation():
             f.write(text)
     lib = FootprintLibrary([d])
     e = lib.load("RF_Module:ESP32-WROOM-32")
-    check(e.source == "library" and e.keepouts == [(-9.0, -20.0, 9.0, -12.75)], "library ESP32: keep-out zone read")
-    check(e.edge_side == "top" and contains(e.courtyard, e.keepouts[0]), "library ESP32: antenna side top, courtyard grown")
+    check(e.source == "library" and e.full_courtyard and contains(e.full_courtyard, (-9.0, -20.0, 9.0, -12.75)),
+          "library ESP32: keep-out zone read (full courtyard contains it)")
+    check(e.edge_side == "top" and e.overhang > 3 and all(contains(e.courtyard, k) for k in e.keepouts),
+          "library ESP32: antenna side top, antenna area allowed past the board edge")
     nz = lib.load("RF_Module:ESP32-WROOM-32_NoZone")
-    check(nz.edge_side == "top" and nz.keepouts and nz.keepouts[0][3] < -5.26, "library ESP32 w/o zone: antenna from pad-free end")
+    check(nz.edge_side == "top" and (nz.overhang > 0 or (nz.keepouts and nz.keepouts[0][3] < -5.26)),
+          "library ESP32 w/o zone: antenna from pad-free end")
     j = lib.load("Connector_Audio:Jack_3.5mm_Test")
     check(j.edge_side == "bottom", "library jack: mouth side from body overhang")
     check(pad(j, "1").slot == (0.8, 1.8) and near(pad(j, "1").drill, 0.8), "library oval drill read as slot")

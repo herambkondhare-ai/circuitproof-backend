@@ -43,6 +43,16 @@ Tick **"Also place & route the PCB"** in the studio (or call `POST /api/pcb`, or
 - **Checking**: every pad, track, via, hole and the board edge is checked on exact geometry; anything that would
   break clearance is removed and reported as unrouted, so the board file is DRC-clean by construction. When
   `kicad-cli` is installed, KiCad's own DRC runs on the result too.
+- **Compact boards**: radio modules sit with their antenna at the board edge and the antenna clearance area hanging
+  past it (Espressif's recommended layout), so a 48 mm wide keep-out no longer sets the board size: the ESP32
+  examples shrink by about 60% (63 x 69 mm to 52 x 32 mm).
+- **GND through the plane**: GND is routed like any net (so crowded pins get room), then its tracks are replaced by
+  the plane: every SMD GND pad gets its own via next to it (exposed pads get vias inside), and original tracks come
+  back only for pins the plane cannot reach. On the 21 test boards GND track length fell by 83%.
+- **Signal integrity**: bottom-layer track costs 2.5x (each bottom track cuts the plane), clock / SPI / USB /
+  crystal nets are routed first and kept 0.3 mm further from other nets; a dense board that cannot be completed
+  that way is routed without these preferences (and the report says so). The report reviews bottom-layer track,
+  signals crossing a cut in the plane and parallel runs closer than 3x the track width.
 - **Ground plane**: the GND net is poured and **filled** on both layers (KiCad 9's command line cannot refill
   zones, so CircuitProof computes the fill itself: zone clearance, edge, holes, keep-outs, no slivers, no floating
   islands), with stitching vias every 8 mm where both layers have plane, never under a part. An independent check

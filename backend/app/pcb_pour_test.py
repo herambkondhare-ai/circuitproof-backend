@@ -63,6 +63,16 @@ with tempfile.TemporaryDirectory() as tmp:
             poly = Polygon([(float(str(q[1])), float(str(q[2]))) for q in pts[1:]])
             check(poly.is_valid and not poly.interiors, "each filled polygon is simple (fractured, no holes)")
 
+    # GND through the plane: a via per SMD GND pad, almost no GND tracks, every GND pad connected
+    check(gp.get("pad_vias", 0) > 0 and not gp.get("gnd_as_tracks"), "GND pads reach the plane through their own vias")
+    check(gp.get("gnd_track_mm", 999) < 30, f"GND is not routed as long tracks ({gp.get('gnd_track_mm')} mm)")
+    check(not [u for u in res["unrouted"] if u["net"] == "GND"], "every GND pad connected (through the plane)")
+    # signal integrity: little bottom-layer track, review present
+    si = st["signal_integrity"]
+    check(si["bottom_track_mm"] < 20 and si["verdict"] in ("low risk", "review"), "bottom layer kept mostly for the plane")
+    # antenna off the board edge: the ESP32 board stays small
+    check(st["board_mm"][0] * st["board_mm"][1] < 2500, f"ESP32 board compact ({st['board_mm']})")
+
     # stitching vias: GND, both layers, never under a part
     stitched = [tuple(map(float, (str(v[1][1]), str(v[1][2])))) for v in parse_sexpr(text)
                 if isinstance(v, list) and v and v[0] == "via"]

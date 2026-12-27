@@ -164,13 +164,37 @@ def rules_from_options(opts):
     return r
 
 
+def _si_lines(si):
+    if not si:
+        return []
+    out = ["## Signal integrity", "",
+           f"- Verdict: **{si['verdict']}**" + (": " + "; ".join(si["risks"]) if si["risks"] else ""),
+           ("- Fast nets: " + ", ".join(si["fast_nets"]) + " (routed first, kept further from other nets)"
+            if si["fast_nets"] else "- Fast nets (clocks, SPI, USB, crystals): none on this board"),
+           f"- Bottom-layer signal/power track: {si['bottom_track_mm']} mm"
+           + (" (" + ", ".join(f"{n} {v}" for n, v in si["bottom_by_net"].items()) + ")" if si["bottom_by_net"] else "")
+           + ": every bottom track cuts the ground plane under it",
+           f"- Top-layer signals crossing a cut in the plane: {si['plane_cut_crossings']}"]
+    if si["coupled_pairs"]:
+        out.append("- Parallel runs closer than 3x track width: " + ", ".join(
+            f"{p['nets'][0]}/{p['nets'][1]} {p['parallel_mm']} mm" + (" (fast)" if p["fast"] else "")
+            for p in si["coupled_pairs"]))
+    else:
+        out.append("- Parallel runs closer than 3x track width: none longer than 3 mm")
+    return out
+
+
 def _plane_line(gp):
     if not gp:
         return "- Ground plane: none (no ground net)"
     if not gp.get("filled"):
         return f"- Ground plane: {gp['net']} pour outline only (press B in KiCad to fill it)"
     area = ", ".join(f"{k} {v} mm²" for k, v in gp.get("area_mm2", {}).items())
-    return f"- Ground plane: **{gp['net']} filled on both layers** ({area}), {gp['stitching_vias']} stitching vias"
+    how = ("GND routed as tracks" if gp.get("gnd_as_tracks") else
+           f"every SMD GND pad joined to the plane by its own via ({gp.get('pad_vias', 0)} vias, "
+           f"{gp.get('gnd_track_mm', 0)} mm of GND stubs)")
+    return (f"- Ground plane: **{gp['net']} filled on both layers** ({area}), {gp['stitching_vias']} stitching vias; "
+            f"{how}")
 
 
 def report_md(name, res, kicad):
@@ -185,7 +209,7 @@ def report_md(name, res, kicad):
                                 f"{kicad['unconnected']} unconnected" if kicad else "not run (kicad-cli not found)"),
              f"- Footprints: {st['footprints']['library']} from KiCad libraries, {st['footprints']['generated']} "
              f"drawn from their KiCad names, {st['footprints']['generic']} generic placeholders",
-             _plane_line(st.get("ground_plane")), "",
+             _plane_line(st.get("ground_plane")), ""] + _si_lines(st.get("signal_integrity")) + ["",
              "## Rules", ""]
     lines += [f"- {k}: {v}" for k, v in res["rules"].items() if k not in ("seed",)]
     if kicad and kicad.get("items"):
