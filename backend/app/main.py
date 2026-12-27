@@ -192,6 +192,8 @@ class PcbOptions(BaseModel):
     via_drill: Optional[float] = None
     mounting_holes: Optional[bool] = None
     route_time_s: Optional[float] = None
+    hole_size: Optional[str] = Field(None, pattern=r"^(M2|M3|none)$",
+                                     description="mounting holes: M3 (default), M2, or none")
     layers: Optional[str] = Field(None, pattern=r"^(auto|1|2|4|top)$",
                                   description="auto (simplest that routes cleanly), 1, 2, 4, or top (2 layers, "
                                               "every track on top)")

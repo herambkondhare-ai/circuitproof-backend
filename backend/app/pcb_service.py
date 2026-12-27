@@ -160,6 +160,11 @@ def rules_from_options(opts):
                 pass
     if "mounting_holes" in (opts or {}):
         r.mounting_holes = bool(opts["mounting_holes"])
+    hs = str((opts or {}).get("hole_size", "")).strip().upper()
+    if hs in ("M2", "M3"):
+        r.hole_size = hs
+    elif hs == "NONE":
+        r.mounting_holes = False
     layers = str((opts or {}).get("layers", "auto")).strip().lower()
     if layers in ("1", "2", "4"):
         r.layers = int(layers)

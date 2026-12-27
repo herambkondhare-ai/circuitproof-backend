@@ -879,7 +879,12 @@ footer a:hover { color: var(--blue); }
           </div>
           <label class="mut" style="font-size:11px">Track <input id="pcb-track" type="number" step="0.05" min="0.15" max="1" value="0.25" style="width:64px"> mm</label>
           <label class="mut" style="font-size:11px">Clearance <input id="pcb-clr" type="number" step="0.05" min="0.1" max="0.6" value="0.2" style="width:64px"> mm</label>
-          <label class="mut" style="font-size:11px"><input type="checkbox" id="pcb-holes" checked> M3 mounting holes</label>
+          <label class="mut" style="font-size:11px" title="Boards under 35 mm on the short side get 2 holes, larger ones 4">Mounting holes
+            <select id="pcb-holes" style="font-size:11px">
+              <option value="M3" selected>M3</option>
+              <option value="M2">M2 (small boards)</option>
+              <option value="none">none</option>
+            </select></label>
           <label class="mut" style="font-size:11px" title="Auto picks the simplest board that routes completely and cleanly">Layers
             <select id="pcb-layers" style="font-size:11px">
               <option value="auto" selected>Auto (simplest that works)</option>
@@ -1578,8 +1583,9 @@ let pcbBlobUrl = null;
 
 function pcbOptions() {
   const num = (id, d) => { const v = parseFloat($(id).value); return isFinite(v) ? v : d; };
-  return { track: num("#pcb-track", 0.25), clearance: num("#pcb-clr", 0.2), mounting_holes: $("#pcb-holes").checked,
-           layers: $("#pcb-layers").value };
+  const holes = $("#pcb-holes").value;
+  return { track: num("#pcb-track", 0.25), clearance: num("#pcb-clr", 0.2), mounting_holes: holes !== "none",
+           hole_size: holes, layers: $("#pcb-layers").value };
 }
 
 function fileUrl(name) { return API_BASE + "/api/files/" + encodeURIComponent(name); }

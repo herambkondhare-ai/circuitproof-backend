@@ -111,3 +111,25 @@ with tempfile.TemporaryDirectory() as tmp:
     check(not fc["ok"] and {"via drill", "copper to board edge"} <= failed, f"fab check flags small vias and edge ({failed})")
 
 print(f"All {passed} layer / fabrication checks passed")
+
+# mounting holes: 2 on small boards, M2 option smaller, none on request
+with tempfile.TemporaryDirectory() as tmp:
+    nl = ps.netlist_from_schematic(EX("01_stm32_oled"), use_kicad_cli=False)
+    lib = FootprintLibrary()
+    a = pcb.generate_pcb(nl, os.path.join(tmp, "m3.kicad_pcb"), "m3", rules=pcb.Rules(layers=2), fplib=lib)
+    b = pcb.generate_pcb(nl, os.path.join(tmp, "m2.kicad_pcb"), "m2", rules=pcb.Rules(layers=2, hole_size="M2"), fplib=lib)
+    c = pcb.generate_pcb(nl, os.path.join(tmp, "no.kicad_pcb"), "no", rules=pcb.Rules(layers=2, mounting_holes=False),
+                         fplib=lib)
+    short = min(a["stats"]["board_mm"])
+    check(len(a["holes"]) == (2 if short < pcb.Placer.TWO_HOLES_BELOW else 4), f"hole count fits the board ({short} mm)")
+    check(all(abs(r - 1.6) < 1e-6 for _, _, r in a["holes"]), "M3 holes are 3.2 mm")
+    check(all(abs(r - 1.1) < 1e-6 for _, _, r in b["holes"]), "M2 holes are 2.2 mm")
+    check(b["stats"]["board_mm"][0] * b["stats"]["board_mm"][1] <= a["stats"]["board_mm"][0] * a["stats"]["board_mm"][1],
+          "M2 board no larger than M3")
+    check(not c["holes"], "no holes when switched off")
+    with open(os.path.join(tmp, "m2.kicad_pcb"), encoding="utf-8") as f:
+        t = f.read()
+    check("(drill 2.2)" in t or "MountingHole_2.2mm_M2" in t, "M2 hole written")
+    check(ps.rules_from_options({"hole_size": "M2"}).hole_size == "M2", "option hole_size=M2")
+    check(not ps.rules_from_options({"hole_size": "none"}).mounting_holes, "option hole_size=none")
+print(f"All {passed} checks passed (layers, fabrication, mounting holes)")

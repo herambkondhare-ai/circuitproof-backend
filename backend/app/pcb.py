@@ -54,6 +54,7 @@ class Rules:
     part_gap: float = 0.8        # extra courtyard spacing for passives
     ic_gap: float = 3.0          # fan-out room around ICs and connectors
     mounting_holes: bool = True
+    hole_size: str = "M3"         # mounting holes: M3 (3.2 mm) or M2 (2.2 mm)
     ground_plane: bool = True    # fill the GND pour on both layers (needs shapely) and add stitching vias
     bottom_cost: float = 2.5     # router cost of bottom-layer track vs top: keeps the bottom ground plane whole
     layers: int = 0              # copper layers: 0 = choose (simplest that works), 1 single-sided, 2, or 4
@@ -311,9 +312,12 @@ class Placer:
     BLOCK_W = 2.0            # decap score: mm a cap may move to keep one more pin corridor clear
     decap = "tight"          # "tight": decaps right at their pin; "ring": outside the IC fan-out ring
     HOLE_R, HOLE_INSET, HOLE_RING = 1.6, 3.5, 3.5    # M3: drill radius, centre -> edge, centre -> courtyards
+    TWO_HOLES_BELOW = 35.0    # boards with a shorter side than this get 2 holes (opposite corners), not 4
 
     def __init__(self, parts, rules):
         self.parts, self.rules = parts, rules
+        spec = HOLE_SPECS.get(getattr(rules, "hole_size", "M3"), HOLE_SPECS["M3"])
+        self.HOLE_R, self.HOLE_INSET, self.HOLE_RING = spec[:3]
         self.reg = {}            # ref -> (inflated courtyard, courtyard, keep-out boxes)
         self.claims = {}         # (ref, pad index) -> decoupling caps sitting at that supply pin
         self.lines = {}          # side -> outward coordinate of the outline (sides with edge parts)
@@ -794,7 +798,7 @@ class Placer:
         if not self.rules.mounting_holes:
             return [], b
         corners = [("left", "top"), ("right", "bottom"), ("right", "top"), ("left", "bottom")]
-        if min(b["left"] + b["right"], b["top"] + b["bottom"]) < 20:
+        if min(b["left"] + b["right"], b["top"] + b["bottom"]) < self.TWO_HOLES_BELOW:
             corners = corners[:2]
         holes = []
         for _ in range(40):
@@ -950,7 +954,7 @@ class Router:
                 self.index.add(cu)
                 self.stamp(cu)
         for hx, hy, hr in self.holes:
-            cu = Copper(Circle(hx, hy, hr + 1.2), 0, (), "hole")  # room for the M3 screw head (5.5 mm)
+            cu = Copper(Circle(hx, hy, hr + (1.2 if hr > 1.3 else 0.8)), 0, (), "hole")  # room for the screw head
             self.index.add(cu)
             self.stamp(cu)
         self.tracks, self.vias = [], []
@@ -1991,6 +1995,7 @@ def _footprint_sexpr(p, net_ids, label=None):
 
 
 MOUNTING_HOLE = "MountingHole:MountingHole_3.2mm_M3"
+HOLE_SPECS = {"M3": (1.6, 3.5, 3.5, MOUNTING_HOLE), "M2": (1.1, 2.6, 2.6, "MountingHole:MountingHole_2.2mm_M2")}
 
 
 def _library_hole(fp, x, y, ref):
@@ -2024,16 +2029,18 @@ def write_kicad_pcb(path, project, parts, router, board, holes, rules, fplib=Non
         out.append(f"  (net {i} {_q(names[i])})")
     for p in sorted(parts.values(), key=lambda p: _natural(p.ref)):
         out.append(_footprint_sexpr(p, router.net_ids, getattr(router, "labels", {}).get(p.ref)))
-    hole_fp = fplib.load(MOUNTING_HOLE) if fplib is not None else None
+    hole_id = HOLE_SPECS.get(rules.hole_size, HOLE_SPECS["M3"])[3]
+    hole_fp = fplib.load(hole_id) if fplib is not None else None
     for k, (hx, hy, r) in enumerate(holes, 1):
         if hole_fp is not None and hole_fp.sexpr is not None:
             out.append(_library_hole(hole_fp, hx, hy, f"H{k}"))
             continue
-        out.append(f'  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (uuid {_u()}) (at {_n(hx)} {_n(hy)})\n'
-                   f'    (property "Reference" "H" (at 0 -2.6 0) (layer "F.Fab") (uuid {_u()}) {_SMALL_FONT})\n'
+        d = round(2 * r, 2)                      # drill = hole diameter (3.2 mm for M3, 2.2 mm for M2)
+        out.append(f'  (footprint {_q(hole_id)} (layer "F.Cu") (uuid {_u()}) (at {_n(hx)} {_n(hy)})\n'
+                   f'    (property "Reference" "H{k}" (at 0 {_n(-r - 1.0)} 0) (layer "F.Fab") (uuid {_u()}) {_SMALL_FONT})\n'
                    f"    (attr exclude_from_pos_files exclude_from_bom)\n"
-                   f'    (fp_circle (center 0 0) (end 3.45 0) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd") (uuid {_u()}))\n'
-                   f'    (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask") (uuid {_u()})))')
+                   f'    (fp_circle (center 0 0) (end {_n(r + 1.85)} 0) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd") (uuid {_u()}))\n'
+                   f'    (pad "" np_thru_hole circle (at 0 0) (size {_n(d)} {_n(d)}) (drill {_n(d)}) (layers "*.Cu" "*.Mask") (uuid {_u()})))')
     x0, y0, x1, y1 = board
     out.append(f"  (gr_rect (start {_n(x0)} {_n(y0)}) (end {_n(x1)} {_n(y1)}) (stroke (width 0.1) (type default)) "
                f'(fill none) (layer "Edge.Cuts") (uuid {_u()}))')
