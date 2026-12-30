@@ -661,7 +661,7 @@ footer a:hover { color: var(--blue); }
           </div>
           <div class="msg ai">
             <h5>AI Explanation · Engineering Assessment</h5>
-            <div id="ai-explanation">Synthesizer places components within A4 bounds and checks I2C voltage levels (VOH ≥ VIH) &amp; SPI bus frequencies.</div>
+            <div id="ai-explanation">Synthesizer places components within the sheet bounds (A4, A3 or A2) and checks I2C voltage levels (VOH ≥ VIH) &amp; SPI bus frequencies.</div>
           </div>
           <div class="msg">
             <h5>Synthesized Artifacts</h5>
@@ -689,7 +689,7 @@ footer a:hover { color: var(--blue); }
       <div class="panel" id="p-mid">
         <div class="ph">
           Schematic · Bounded KiCad Canvas
-          <span style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--tx2)" id="sch-coords-info">A4 Sheet: 297 x 210 mm</span>
+          <span style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--tx2)" id="sch-coords-info">Sheet: A4, or A3/A2 for larger designs</span>
         </div>
         <div class="tb" id="tb">
           <button id="zi" aria-label="Zoom In">＋ Zoom In</button>
@@ -702,7 +702,7 @@ footer a:hover { color: var(--blue); }
           <button id="tw" class="on" aria-label="Toggle Wires">Wires</button>
         </div>
         <div class="warnbar" id="warnbar">
-          <span>⚡ A4 Bounded: Components and auto-routed wires are strictly placed within KiCad sheet limits.</span>
+          <span>⚡ Sheet-bounded: parts are placed within KiCad sheet limits, on A4 or a larger sheet when the design needs it.</span>
         </div>
         <div class="canvaswrap">
           <svg id="svg" viewBox="0 0 600 360" role="img" aria-label="Interactive schematic canvas"></svg>

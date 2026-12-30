@@ -305,14 +305,26 @@ _PIN_OUT = {
 }
 
 
+class PageFullError(SynthesisError):
+    """The parts did not fit on the current sheet; synthesize() retries on the next larger one."""
+
+
+# KiCad sheet sizes (width, height in mm). A design starts on A4 and moves up only when it does not fit, the way
+# an engineer picks a bigger sheet for a bigger circuit instead of cramming or rejecting it.
+PAGES = (("A4", 297.0, 210.0), ("A3", 420.0, 297.0), ("A2", 594.0, 420.0))
+
+
+def page_bounds(width, height):
+    """Placement area on a sheet: a 30 mm margin top/left, room for the title block bottom/right."""
+    min_x, max_x, min_y, max_y = 30.0, width - 37.0, 30.0, height - 40.0
+    span = max_x - min_x  # A4 zones were 65 / 85 / 80 mm of 230: keep those proportions on larger sheets
+    z1, z2 = min_x + span * 65 / 230, min_x + span * 150 / 230
+    return min_x, max_x, min_y, max_y, {"power": (min_x, z1), "mcu": (z1, z2), "peripheral": (z2, max_x)}
+
+
 class SchematicSynthesizer:
-    MIN_X, MAX_X = 30.0, 260.0
-    MIN_Y, MAX_Y = 30.0, 170.0
-    ZONES = {
-        "power":      (30.0, 95.0),
-        "mcu":        (95.0, 180.0),
-        "peripheral": (180.0, 260.0),
-    }
+    MIN_X, MAX_X, MIN_Y, MAX_Y, ZONES = page_bounds(297.0, 210.0)
+    paper = "A4"
 
     def __init__(self, output_dir=".", symbol_dirs=None):
         self.output_dir = output_dir
@@ -343,8 +355,7 @@ class SchematicSynthesizer:
                         return X, Y, box
                     X = round(X + SCAN_STEP, 4)
                 Y = round(Y + SCAN_STEP, 4)
-        raise SynthesisError("Design does not fit inside the A4 bounds; split it into sheets "
-                             "or reduce components.")
+        raise PageFullError(f"Design does not fit on an {self.paper} sheet.")
 
     # ---------- pins
     @staticmethod
@@ -397,8 +408,20 @@ class SchematicSynthesizer:
         return {c["reference"]: self.lib.get(c["lib_id"])["pins"] for c in components}
 
     # ---------- main entry
-    def synthesize(self, schematic_name, components_list, nets_list=None, project_name=None,
-                   add_power_flags=True, add_no_connects=True, open_single_pin_nets=False):
+    def synthesize(self, *args, **kwargs):
+        """Draw the schematic on the smallest sheet it fits: A4, else A3, else A2 (see _synthesize_page)."""
+        for name, w, h in PAGES:
+            self.paper = name
+            self.MIN_X, self.MAX_X, self.MIN_Y, self.MAX_Y, self.ZONES = page_bounds(w, h)
+            try:
+                return self._synthesize_page(*args, **kwargs)
+            except PageFullError:
+                continue
+        raise SynthesisError(f"Design does not fit even on an {PAGES[-1][0]} sheet; split it into "
+                             "sheets or reduce components.")
+
+    def _synthesize_page(self, schematic_name, components_list, nets_list=None, project_name=None,
+                         add_power_flags=True, add_no_connects=True, open_single_pin_nets=False):
         """
         components_list: [{"reference": "U1", "lib_id": "MCU_ST_STM32F1:STM32F103C8Tx",
                            "value": "STM32F103", "footprint": "...", "block": "mcu"}, ...]
@@ -519,7 +542,7 @@ class SchematicSynthesizer:
         # 3. Write the file
         out = [f"(kicad_sch (version {self.lib.max_version}) (generator \"circuitproof\")",
                f"  (uuid {q(root_uuid)})",
-               '  (paper "A4")',
+               f'  (paper "{self.paper}")',
                "  (lib_symbols"]
         for info in {i["comp"]["lib_id"]: i["info"] for i in insts.values()}.values():
             out.append("    " + dump_sexpr(info["sexpr"], 2))
