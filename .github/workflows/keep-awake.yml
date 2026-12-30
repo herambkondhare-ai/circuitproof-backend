@@ -1,0 +1,21 @@
+# Keeps the free Render instance from sleeping: Render spins a free web service down after 15 minutes without
+# traffic. This visits the tiny /healthz probe every 10 minutes (about 2 MB of traffic a month).
+# GitHub may delay scheduled runs at busy times, so cron-job.org is the main pinger; this is the backup.
+name: keep-awake
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Visit the site
+        run: |
+          for i in 1 2 3; do
+            if curl -fsS --max-time 90 https://circuitproof.onrender.com/healthz; then exit 0; fi
+            sleep 20
+          done
+          echo "site did not answer (it may be redeploying)"
