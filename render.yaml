@@ -24,6 +24,6 @@ services:
       - key: CP_LLM_PROVIDER
         value: nvidia
       - key: CP_LLM_MODEL
-        value: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+        value: nvidia/nemotron-3-ultra-550b-a55b   # won the 24-circuit eval: 19/24 accepted, ~14 s per design
       - key: CP_LLM_API_KEY     # your NVIDIA key: Render asks for it when you create the Blueprint.
         sync: false             # never written in this file or in GitHub

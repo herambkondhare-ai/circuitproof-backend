@@ -116,7 +116,7 @@ Open `schematic.svg` to view a design in the browser, or `schematic.kicad_sch` i
 ## How CircuitProof uses NVIDIA Nemotron
 
 CircuitProof's model is **NVIDIA Nemotron**, an open model family from NVIDIA:
-`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`, called through the **NVIDIA API catalog**
+`nvidia/nemotron-3-ultra-550b-a55b`, called through the **NVIDIA API catalog**
 (`https://integrate.api.nvidia.com/v1`) with an OpenAI-compatible client
 ([`backend/app/llm_client.py`](backend/app/llm_client.py)).
 
@@ -161,7 +161,7 @@ so that it is not sent.
 3. Configure Nemotron. Get a free API key at build.nvidia.com, then run once:
    ```
    setx CP_LLM_PROVIDER "nvidia"
-   setx CP_LLM_MODEL "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+   setx CP_LLM_MODEL "nvidia/nemotron-3-ultra-550b-a55b"
    setx CP_LLM_API_KEY "nvapi-..."
    ```
    Open a **new** terminal afterwards. Never commit API keys. To use a local model instead, set
@@ -197,6 +197,23 @@ A generation usually takes 30 seconds to 3 minutes, depending on how busy the mo
 **Verification Center** lists every finding; **Download .kicad_sch** saves the schematic.
 
 ## Results
+
+### Model comparison (December 2026)
+
+All 24 prompts in [`backend/eval/prompts.json`](backend/eval/prompts.json), one run each, through NVIDIA's free API,
+scored by the referee and the expected-content checks (`backend/eval/run_eval.py`):
+
+| Model | Accepted by referee | Expected checks passed | Median time per design |
+| --- | --- | --- | --- |
+| **nemotron-3-ultra-550b-a55b** (now the default) | **19 / 24** | **76 / 108 (70%)** | **~17 s** |
+| nemotron-3-nano-omni-30b-a3b-reasoning | 16 / 24 | 75 / 108 (69%) | ~65 s |
+| nemotron-3.5-lightning-30b-a3b | 8 / 24 | 58 / 108 (54%) | ~95 s |
+
+Ultra is as thorough as Nano and about 4x faster. Its remaining failures (ESP32 IMU, ESP32 relay, buttons/LEDs,
+battery charger, RP2040 flash) end in the repair limit or the time budget, never in a wrong design being accepted.
+Gemini's free tier (20 requests a day) ran out during the run and is not usable for a public site.
+
+### Earlier measurements (Nemotron Nano)
 
 Measured on this codebase with `nemotron-3-nano-omni-30b-a3b-reasoning` (thinking off) through NVIDIA's free API:
 
