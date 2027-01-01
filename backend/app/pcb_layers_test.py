@@ -54,8 +54,10 @@ with tempfile.TemporaryDirectory() as tmp:
     real_esp32 = (lib.load("RF_Module:ESP32-WROOM-32") or object())
     real_esp32 = getattr(real_esp32, "source", "") == "library"
     check(st["layers"] == 2, f"auto: the ESP32 board needs no 4-layer stack ({st['layer_reason']})")
-    if real_esp32:          # with KiCad's footprint every track fits on top (with the drawn one, SDA must cross)
-        check(st["top_only"], f"auto: simple ESP32 board routed on top only ({st['layer_reason']})")
+    # top only when every track fits there without running under a part; on this placement +3V3 would have to
+    # pass under the ESP32 module, so one short bottom-layer jump is the cleaner board (both are 2-layer boards)
+    check(st["top_only"] or "both sides" in st["layer_reason"], f"auto: top only or a plain 2-layer board "
+          f"({st['layer_reason']})")
     check(st["routed"] == st["connections"] and st["drc_violations"] == 0, "auto: complete and clean")
     if st["top_only"]:
         check(not [t for t in res["router"].tracks if t["layer"] == "B.Cu"], "auto: no track on the bottom layer")

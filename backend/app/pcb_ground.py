@@ -131,6 +131,9 @@ def add_ground_vias(router, parts, rules, gid):
                 via = Circle(x, y, r)
                 if not _via_ok(router, via, gid, rules, own=cu):
                     continue
+                if any(router.under_body(cx + (x - cx) * t, cy + (y - cy) * t, gid) for t in (0.6, 1.0)) \
+                        if hasattr(router, "under_body") else False:
+                    continue                           # no stub or via under a part (between its pads)
                 w = rules.track
                 stub = Capsule(cx, cy, x, y, w / 2)
                 if not router.index.clear(stub, gid, ("F.Cu",), rules.clearance):

@@ -82,6 +82,8 @@ class Rules:
     layers: int = 0              # copper layers: 0 = choose (simplest that works), 1 single-sided, 2, or 4
     top_only: bool = False       # 2 layers with every track on top: the bottom stays an unbroken ground plane
     fast_spacing: float = 0.3    # extra mm other nets keep from clock / high-speed tracks (crosstalk)
+    body_keepout: bool = True    # no top-layer track or via under a part's body (between its own pads)
+    body_relax: bool = True      # may drop body_keepout as a last resort to complete the board
     route_time_s: float = 20.0
     seed: int = 7
 
@@ -948,6 +950,68 @@ class Router:
                         sub[mask & (sub == 0)] = net
                         sub[mask & (sub != net) & (sub != 0)] = -1
 
+    def under_body(self, x, y, net):
+        """True when (x, y) is under a part's body where `net` may not go (see stamp_bodies)."""
+        for box, allowed, _ in getattr(self, "body_zones", ()):
+            if box[0] < x < box[2] and box[1] < y < box[3] and net not in allowed:
+                return True
+        return False
+
+    BODY_OVERHANG = 2.0      # mm a body must extend past its pads before that side counts as body, not margin
+
+    def body_box(self, p):
+        """The area under a part's body: the box around its pads (2+ pads). None for single pads and holes."""
+        shapes = [self.pad_cu[(p.ref, i)].shape for i, pad in enumerate(p.fp.pads)
+                  if pad.kind != "np_thru_hole" and (p.ref, i) in self.pad_cu]
+        if len(shapes) < 2:
+            return None
+        bb = [s.bbox() for s in shapes]
+        box = [min(b[0] for b in bb), min(b[1] for b in bb), max(b[2] for b in bb), max(b[3] for b in bb)]
+        p._pad_box = tuple(box)
+        # where the body reaches well past the pads (a module's antenna end, a connector's housing), the body
+        # outline is the limit on that side, not the last pad
+        cy = p.courtyard()
+        for i, sign in ((0, -1), (1, -1), (2, 1), (3, 1)):
+            if (cy[i] - box[i]) * sign > self.BODY_OVERHANG or p.category == "module":
+                box[i] = cy[i]                  # a module's whole can is body, right to its outline
+        return tuple(box)
+
+    def stamp_bodies(self):
+        """A PCB designer does not run a top-layer track (or put a via) under a part: between a resistor's pads,
+        under a switch or a module. It passes clearance checks but invites solder bridges, is hard to inspect and
+        rework, and puts copper under metal bodies. Every free top-layer cell inside a part's pad box is blocked;
+        cells next to a pad keep that pad's net, so each pad is still reached from outside. The bottom layer
+        (under an SMD part) stays allowed."""
+        li = self.LAYERS.index("F.Cu")
+        self.body_zones = []                    # (box, nets allowed under it): for later copper too
+        # with a ground plane, GND under a chip joins the plane (its tracks mostly become vias); other nets may not
+        gnd = next((v for k, v in self.net_ids.items() if is_ground_net(k)), None) \
+            if self.rules.ground_plane and pcb_pour.HAVE_SHAPELY else None
+        for p in self.parts.values():
+            box = self.body_box(p)
+            if box is None:
+                continue
+            win = self._window(box, 0)
+            if win[0] >= win[1] or win[2] >= win[3]:
+                continue
+            X, Y = self.GX[win[0]:win[1], win[2]:win[3]], self.GY[win[0]:win[1], win[2]:win[3]]
+            inside = (X > box[0]) & (X < box[2]) & (Y > box[1]) & (Y < box[3])
+            # a pad in the middle of the part (the exposed ground pad of a module or QFN) must still be reachable:
+            # its own net may pass under the body, every other net may not
+            inner = set()
+            for i, pad in enumerate(p.fp.pads):
+                cu = self.pad_cu.get((p.ref, i))
+                if cu is None or pad.kind == "np_thru_hole" or not cu.net:
+                    continue
+                b, pb = cu.shape.bbox(), p._pad_box      # "in the middle" = inside the ring of pins
+                if b[0] > pb[0] + 0.01 and b[1] > pb[1] + 0.01 and b[2] < pb[2] - 0.01 and b[3] < pb[3] - 0.01:
+                    inner.add(cu.net)
+            fill = inner.pop() if len(inner) == 1 else (gnd if not inner and gnd else -1)
+            self.body_zones.append((box, {fill, gnd} - {None, -1}, p.ref))
+            for grid in (self.tgrid[li], self.vgrid[li]):
+                sub = grid[win[0]:win[1], win[2]:win[3]]
+                sub[inside & (sub == 0)] = fill
+
     def reset(self):
         R = self.rules
         self.tgrid = np.zeros((2, self.ny, self.nx), dtype=np.int32)
@@ -975,6 +1039,8 @@ class Router:
                             "hole", p.ref)
                 self.index.add(cu)
                 self.stamp(cu)
+        if R.body_keepout:
+            self.stamp_bodies()
         for hx, hy, hr in self.holes:
             cu = Copper(Circle(hx, hy, hr + (1.2 if hr > 1.3 else 0.8)), 0, (), "hole")  # room for the screw head
             self.index.add(cu)
@@ -1530,15 +1596,23 @@ def _layout(parts, nets, rules, t0, skip=()):
             (rules.fast_spacing > 0 and any(is_fast_net(n) for n in nets))
         # signal-integrity rules (bottom layer costly, fast nets spaced) first, with half the time; a dense board
         # that cannot route completely that way is routed again without them: a connected board comes first
-        tries = [(rules, now + (end - now) / 2 if strict else end)]
+        # relax in steps, completeness first but giving up as little as possible: the signal-integrity preferences
+        # go first (parts stay clear of tracks), the no-tracks-under-parts rule only as the last resort
+        steps = [rules]
+        si = replace(rules, bottom_cost=1.0, fast_spacing=0.0) if strict else rules
         if strict:
-            tries.append((replace(rules, bottom_cost=1.0, fast_spacing=0.0), end))
+            steps.append(si)
+        if rules.body_keepout and rules.body_relax:
+            steps.append(replace(si, body_keepout=False))
+        share = (end - now) / len(steps)
+        tries = [(r_, now + share * (i + 1)) for i, r_ in enumerate(steps)]
         for r_, dl in tries:
             for p in parts.values():
                 p.x = p.y = 0.0
                 p.rot, p.placed, p.edge = 0, False, None
             lay = _place_and_route(parts, nets, r_, profile, dl, skip)
             lay["profile"], lay["relaxed"] = k, r_ is not rules
+            lay["body_keepout"] = r_.body_keepout
             if best_layout is None or lay["best"][0] < best_layout["best"][0]:
                 best_layout = lay
             if lay["best"][0] == 0:
@@ -1695,9 +1769,12 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
         nts = list(base_notes)
         plane_mode = bool(gnd and r.ground_plane and pcb_pour.HAVE_SHAPELY)
         lay = _layout(parts, nets, r, _clock())
-        if lay.get("relaxed"):
+        if lay.get("relaxed") and lay.get("body_keepout", True):
             nts.append("Routed without the signal-integrity preferences (bottom-layer cost, extra spacing for "
                        "fast nets): the board could not be completed with them.")
+        elif lay.get("relaxed"):
+            nts.append("Some top-layer tracks pass under parts (between their pads): the board could not be "
+                       "completed otherwise. Check them, or give the parts more room.")
         res = _finish(parts, nets, r, lay, gnd, plane_mode=plane_mode, notes=nts)
         if res is None:                 # the finished plane failed its checks: GND as routed tracks
             nts.append("GND kept as routed tracks: the computed plane failed its checks.")
@@ -1715,7 +1792,9 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
     else:
         tried = []
         budget_end = _clock() + 3 * rules.route_time_s      # the whole choice, all attempts together
-        ladder = [(replace(rules, layers=2, top_only=True, route_time_s=max(4.0, rules.route_time_s / 3)),
+        # the top-only board must be clean: tracks under parts are a worse trade than using the bottom layer
+        ladder = [(replace(rules, layers=2, top_only=True, route_time_s=max(4.0, rules.route_time_s / 3),
+                           body_relax=False),
                    "simple board: every track fits on the top layer, so the bottom is left as one unbroken ground "
                    "plane (the cheapest board, and the best return path for every signal)"),
                   (replace(rules, layers=2, top_only=False),
