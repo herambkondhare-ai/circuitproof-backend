@@ -32,3 +32,6 @@ backend/app/pcb_bench_out/
 backup_*.zip
 backend/eval/models.json
 backend/eval/results/
+
+# PCB self-tuning run logs (python backend/app/tune_pcb.py)
+backend/app/tune_runs/

@@ -213,6 +213,23 @@ Ultra is as thorough as Nano and about 4x faster. Its remaining failures (ESP32 
 battery charger, RP2040 flash) end in the repair limit or the time budget, never in a wrong design being accepted.
 Gemini's free tier (20 requests a day) ran out during the run and is not usable for a public site.
 
+### Self-tuning PCB layout
+
+`backend/app/tune_pcb.py` searches the router's and placer's judgement-call knobs (via cost, 45-degree cost,
+rip-up penalty, part spacing, bottom-layer cost, crystal spacing) automatically: it lays out a set of real
+boards with each candidate setting, scores every board (incomplete connections and DRC errors first, then tracks
+under parts, vias, length, board area, bottom-layer track, ground-plane cuts, time) and keeps the best, evolving
+from there. Boards the search never sees decide whether the winner is adopted; the winner goes to
+`backend/app/pcb_tuned.json`, which the layout engine loads at start. Design rules (widths, clearances) are never
+tuned.
+
+First run (January 2027, 22 boards: the AI models' eval designs plus the examples, 36 settings in 84 minutes):
+on 7 held-out boards, all complete either way, tracks under parts fell from 52 to 43 and vias from 289 to 273.
+Layouts vary a little between runs because routing budgets are time-based, so hold-out results are now judged on
+two runs each.
+
+    python backend/app/tune_pcb.py backend/eval/results/schematics --minutes 90 --adopt
+
 ### Earlier measurements (Nemotron Nano)
 
 Measured on this codebase with `nemotron-3-nano-omni-30b-a3b-reasoning` (thinking off) through NVIDIA's free API:

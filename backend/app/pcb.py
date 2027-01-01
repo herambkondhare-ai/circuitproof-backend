@@ -64,6 +64,41 @@ def _clock():
     return max(time.thread_time() - _clk.cpu, (time.monotonic() - _clk.wall) / ROUTE_WALL_SLACK)
 
 
+# ---- tunable knobs
+# Router and placer costs that are judgement calls rather than rules. tune_pcb.py searches them automatically on
+# a set of real boards (score: completeness, DRC, tracks under parts, size, length, vias) and writes the winner to
+# pcb_tuned.json next to this file, which is loaded here. Rules (clearances, widths) are never tuned.
+TUNE_DEFAULTS = {
+    "via_mm": 2.0,          # a via costs like this many mm of track
+    "diag": 1.1,            # extra cost factor of a 45-degree step
+    "wrong_dir": 1.4,       # cost factor of a step against the layer's preferred direction
+    "ripup_penalty": 6.0,   # cost of passing where a ripped-up net wanted to go
+    "part_gap": 0.8,        # extra courtyard spacing for passives (mm)
+    "ic_gap": 3.0,          # fan-out room around ICs and connectors (mm)
+    "bottom_cost": 2.5,     # bottom-layer step cost (keeps the ground plane whole)
+    "tight_xtal": 0.3,      # crystal spacing from its pins (mm)
+}
+TUNE = dict(TUNE_DEFAULTS)
+_TUNED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pcb_tuned.json")
+
+
+def load_tune(path=_TUNED_FILE):
+    """Apply tuned knobs from pcb_tuned.json (if present); unknown or broken entries are ignored."""
+    TUNE.clear()
+    TUNE.update(TUNE_DEFAULTS)
+    try:
+        import json
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f).get("knobs", {})
+        TUNE.update({k: float(v) for k, v in data.items() if k in TUNE_DEFAULTS})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return TUNE
+
+
+load_tune()
+
+
 @dataclass
 class Rules:
     track: float = 0.25          # signal track width
@@ -73,12 +108,12 @@ class Rules:
     via_drill: float = 0.3
     edge_clearance: float = 0.5
     grid: float = 0.2            # router grid
-    part_gap: float = 0.8        # extra courtyard spacing for passives
-    ic_gap: float = 3.0          # fan-out room around ICs and connectors
+    part_gap: float = field(default_factory=lambda: TUNE["part_gap"])   # extra courtyard spacing, passives
+    ic_gap: float = field(default_factory=lambda: TUNE["ic_gap"])       # fan-out room around ICs, connectors
     mounting_holes: bool = True
     hole_size: str = "M3"         # mounting holes: M3 (3.2 mm) or M2 (2.2 mm)
     ground_plane: bool = True    # fill the GND pour on both layers (needs shapely) and add stitching vias
-    bottom_cost: float = 2.5     # router cost of bottom-layer track vs top: keeps the bottom ground plane whole
+    bottom_cost: float = field(default_factory=lambda: TUNE["bottom_cost"])  # router cost of bottom-layer track vs top: keeps the bottom ground plane whole
     layers: int = 0              # copper layers: 0 = choose (simplest that works), 1 single-sided, 2, or 4
     top_only: bool = False       # 2 layers with every track on top: the bottom stays an unbroken ground plane
     fast_spacing: float = 0.3    # extra mm other nets keep from clock / high-speed tracks (crosstalk)
@@ -331,7 +366,7 @@ class Placer:
     `lines` holds the outline position of every side that has an edge part; nothing else may come closer than
     BOARD_MARGIN to such a side, so the edge parts stay flush with the final outline."""
     TIGHT_DECAP = 0.05       # courtyard spacing for a decoupling cap at its pin (courtyards must not overlap)
-    TIGHT_XTAL = 0.3         # crystal: a little room for its two tracks
+    TIGHT_XTAL = property(lambda self: TUNE["tight_xtal"])   # crystal: a little room for its two tracks
     CORRIDOR = 2.0           # escape corridor kept in front of every signal pin of an IC (mm)
     BLOCK_W = 2.0            # decap score: mm a cap may move to keep one more pin corridor clear
     decap = "tight"          # "tight": decaps right at their pin; "ring": outside the IC fan-out ring
@@ -1170,7 +1205,8 @@ class Router:
     def astar(self, sources, goals, net, passable, via_ok, tx, ty, budget=250000, penalty=None):
         nx, N = self.nx, self.N
         g = self.rules.grid
-        VIA = 2.0 / g                     # a via costs like 2 mm of track
+        VIA = TUNE["via_mm"] / g          # a via costs like this many mm of track (2 by default)
+        DIAG, WRONG, RIP = TUNE["diag"], TUNE["wrong_dir"], TUNE["ripup_penalty"]
         bottom = max(1.0, self.rules.bottom_cost)   # every bottom-layer track cuts the ground plane under it
         INF = float("inf")
         dist = {}
@@ -1219,13 +1255,13 @@ class Router:
                 if dx and dy and not (ok[cy * nx + x2] and ok[y2 * nx + cx]):
                     continue
                 if dx and dy:
-                    step *= 1.1
+                    step *= DIAG
                 elif (dy != 0) != (pref[li] == 1):
-                    step *= 1.4
+                    step *= WRONG
                 if li == 1:
                     step *= bottom
                 if penalty is not None and penalty[li][c2]:
-                    step += 6.0
+                    step += RIP
                 k2 = li * N + c2
                 nd = d + step
                 if nd < dist.get(k2, INF):
@@ -1490,6 +1526,32 @@ def widen_supplies(router, rules):
                 widened += 1
                 break
     return widened
+
+
+def tracks_under_parts(res):
+    """Top-layer tracks that run under a part's body (inside its box, off its pads), other than the nets the router
+    allows there (a pad in the middle of the part; GND when it becomes a plane). Returns [(ref, net id)]."""
+    router, parts, hits = res["router"], res["parts"], []
+    zones = getattr(router, "body_zones", None)
+    if zones is None:                               # the rule was given up: measure against the same boxes
+        zones = [(router.body_box(p), set(), p.ref) for p in parts.values() if router.body_box(p)]
+    for box, allowed, ref in zones:
+        p = parts[ref]
+        pads = [router.pad_cu[(ref, i)].shape for i, pad in enumerate(p.fp.pads)
+                if pad.kind != "np_thru_hole" and (ref, i) in router.pad_cu]
+        for t in router.tracks:
+            if "F.Cu" not in t["cu"].layers or t["net"] in allowed:
+                continue
+            s = t["cu"].shape
+            for k in range(21):
+                x, y = s.x1 + (s.x2 - s.x1) * k / 20, s.y1 + (s.y2 - s.y1) * k / 20
+                # under the body = inside the box (one router grid step in from its edge) and further from every
+                # pad than the clearance plus a grid step; a track leaving its own pad may hug that pad
+                if box[0] + .2 < x < box[2] - .2 and box[1] + .2 < y < box[3] - .2 and \
+                        all(distance(Circle(x, y, 0.01), q) > 0.5 for q in pads):
+                    hits.append((ref, t["net"]))
+                    break
+    return hits
 
 
 # ================================================================== main entry

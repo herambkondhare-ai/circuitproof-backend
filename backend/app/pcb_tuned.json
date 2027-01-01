@@ -1,0 +1,18 @@
+{
+  "knobs": {
+    "via_mm": 2.558,
+    "diag": 1.001,
+    "wrong_dir": 1.4,
+    "ripup_penalty": 6.867,
+    "part_gap": 0.776,
+    "ic_gap": 2.864,
+    "bottom_cost": 2.5,
+    "tight_xtal": 0.241
+  },
+  "run": "20270101-210117 (setting #22)",
+  "boards": 22,
+  "train_score": 8090,
+  "holdout_score": 2112,
+  "holdout_before": 2231,
+  "note": "Hold-out re-measured in a separate run: 7 boards, all complete with both; tracks under parts 52 -> 43, vias 289 -> 273. The search run's own hold-out numbers (16922 -> 2122) were inflated by run-to-run variation on one board."
+}
