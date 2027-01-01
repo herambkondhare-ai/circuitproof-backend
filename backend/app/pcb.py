@@ -23,6 +23,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+import threading
 
 import numpy as np
 
@@ -40,6 +41,27 @@ import pcb_pour
 
 class PCBError(RuntimeError):
     pass
+
+
+# ---- routing clock
+# Time budgets (route_time_s and every deadline derived from it) count the CPU time this layout has actually used,
+# not wall-clock seconds. On a shared server with a fraction of a CPU (Render's free plan gives 0.1 CPU) a wall-clock
+# budget let the router do a tenth of the work it does on a laptop and left boards half routed; CPU time gives the
+# same result everywhere, only slower where the CPU is slower. ROUTE_WALL_SLACK caps the wait: the clock never runs
+# slower than 1/ROUTE_WALL_SLACK of real time, so a starved server still finishes within that many times the budget.
+ROUTE_WALL_SLACK = max(1.0, float(os.getenv("CP_ROUTE_WALL_SLACK", "10")))
+_clk = threading.local()
+
+
+def _clock_start():
+    _clk.cpu, _clk.wall = time.thread_time(), time.monotonic()
+
+
+def _clock():
+    """Seconds of layout work so far: this thread's CPU time, but at least wall time / ROUTE_WALL_SLACK."""
+    if not hasattr(_clk, "cpu"):
+        _clock_start()
+    return max(time.thread_time() - _clk.cpu, (time.monotonic() - _clk.wall) / ROUTE_WALL_SLACK)
 
 
 @dataclass
@@ -1002,7 +1024,7 @@ class Router:
         tails = dict(self.attach(*pads[0], net, self.static_index, self.static_t))
         names = {v: k for k, v in self.net_ids.items()}
         for target in pads[1:]:
-            if time.monotonic() > deadline:
+            if _clock() > deadline:
                 break
             goals = self.attach(*target, net, self.static_index, self.static_t)
             sources = {k: _len(t) / self.rules.grid for k, t in tails.items()}
@@ -1217,7 +1239,7 @@ class Router:
         tails = dict(reach[(seed[0].ref, seed[1])])  # (li, cell) -> tail to a connected pad
         routed = failed = 0
         while rest:
-            if time.monotonic() > deadline:
+            if _clock() > deadline:
                 failed += len(rest)
                 break
             tp = [centre(*t) for t in tree]
@@ -1265,7 +1287,7 @@ def _route_with_ripup(router, order, nets, span, deadline, soft=()):
     failed = {n: f for n, f in router.route(order, deadline).items() if n not in soft}
     best = (sum(failed.values()), list(router.tracks), list(router.vias), dict(failed))
     rips, passes, last_gain = {}, 1, 1
-    while failed and time.monotonic() < deadline - 1:
+    while failed and _clock() < deadline - 1:
         name = min(failed, key=lambda n: (rips.get(n, 0), -failed[n]))
         if rips.get(name, 0) >= 5 or passes > 60 or passes - last_gain >= RIPUP_PATIENCE:
             break                       # no progress for a while: more rip-up will not help
@@ -1453,7 +1475,7 @@ def _place_and_route(parts, nets, rules, profile, deadline, skip=()):
             best, stale = result, 0
         else:
             stale += 1
-        if best[0] == 0 or time.monotonic() > deadline - 3 or stale >= RESTART_PATIENCE:
+        if best[0] == 0 or _clock() > deadline - 3 or stale >= RESTART_PATIENCE:
             break
         # start over with the stubborn nets first and the rest shuffled
         failed = set(result[3])
@@ -1472,7 +1494,7 @@ def _place_and_route(parts, nets, rules, profile, deadline, skip=()):
         open_soft = [n for n in before if n in soft]
         if open_soft:
             router.remove_nets(open_soft)
-            extra, n2 = _route_with_ripup(router, open_soft, nets, span, time.monotonic() + 4.0)
+            extra, n2 = _route_with_ripup(router, open_soft, nets, span, _clock() + 4.0)
             attempts += n2
             hard_after = sum(f for k, f in extra[3].items() if k not in soft)
             if extra[0] < sum(before.values()) and hard_after <= best[0]:
@@ -1498,7 +1520,7 @@ def _layout(parts, nets, rules, t0, skip=()):
         for p in parts.values():
             p.x = p.y = 0.0
             p.rot, p.placed, p.edge = 0, False, None
-        now = time.monotonic()
+        now = _clock()
         if k and t0 + 2 * rules.route_time_s - now < min(5.0, rules.route_time_s / 2):
             break                        # no time left for another placement
         end = min(now + rules.route_time_s, t0 + 2 * rules.route_time_s)
@@ -1658,6 +1680,7 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
     rules = rules or Rules()
     fplib = fplib or FootprintLibrary()
     t0 = time.monotonic()
+    _clock_start()
     parts, notes = build_parts(netlist, fplib, explicit_footprints)
     if not parts:
         raise PCBError("The design has no parts to put on a board")
@@ -1671,7 +1694,7 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
         """One complete layout with rules r: (result tuple, notes, layout, missing links, SI review)."""
         nts = list(base_notes)
         plane_mode = bool(gnd and r.ground_plane and pcb_pour.HAVE_SHAPELY)
-        lay = _layout(parts, nets, r, time.monotonic())
+        lay = _layout(parts, nets, r, _clock())
         if lay.get("relaxed"):
             nts.append("Routed without the signal-integrity preferences (bottom-layer cost, extra spacing for "
                        "fast nets): the board could not be completed with them.")
@@ -1691,7 +1714,7 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
             reason = "every track on top, bottom left as an unbroken ground plane, as requested"
     else:
         tried = []
-        budget_end = time.monotonic() + 3 * rules.route_time_s      # the whole choice, all attempts together
+        budget_end = _clock() + 3 * rules.route_time_s      # the whole choice, all attempts together
         ladder = [(replace(rules, layers=2, top_only=True, route_time_s=max(4.0, rules.route_time_s / 3)),
                    "simple board: every track fits on the top layer, so the bottom is left as one unbroken ground "
                    "plane (the cheapest board, and the best return path for every signal)"),
@@ -1701,7 +1724,7 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
                    "4 layers: signals on the outside, a solid ground plane (inner 1) and the main supply plane "
                    "(inner 2) inside, because 2 layers could not route it completely or cleanly")]
         for k, (r, why) in enumerate(ladder):
-            if k and time.monotonic() > budget_end:
+            if k and _clock() > budget_end:
                 break                                  # out of time: keep the best board so far
             res, nts, lay, missing, si = attempt(r)
             tried.append((missing, k, r, why, res, nts, lay, si))
