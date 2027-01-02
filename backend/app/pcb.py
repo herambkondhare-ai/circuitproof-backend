@@ -77,6 +77,8 @@ TUNE_DEFAULTS = {
     "ic_gap": 3.0,          # fan-out room around ICs and connectors (mm)
     "bottom_cost": 2.5,     # bottom-layer step cost (keeps the ground plane whole)
     "tight_xtal": 0.3,      # crystal spacing from its pins (mm)
+    "supply_bottom": 2.0,   # extra bottom-layer cost factor for power nets: power stays on top, wide, and out of
+                            # the ground plane (a long thin supply track on the bottom cuts the plane in two)
 }
 TUNE = dict(TUNE_DEFAULTS)
 _TUNED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pcb_tuned.json")
@@ -280,8 +282,29 @@ def _overlap(a, b):
     return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
 
 
+# power nets without a voltage in their name (VBUS, VIN, VBAT, VCC, VDD...): power all the same for layout
+_POWER_NAME = re.compile(r"^\+?(VBUS|VIN|VI|VBAT|VSYS|VCC|VDD|VDDA|VDDIO|VMOT|VMOTOR|VM|VPP|PWR|VPWR|VRAW|RAW|"
+                         r"V_IN|V_BAT|V_BUS|V_SYS)(_?(IN|RAW|PROT|FUSED|SW|USB|EXT))?$", re.I)
+
+
 def is_supply(net):
-    return rail_voltage(net) is not None
+    if rail_voltage(net) is not None:
+        return True
+    base = (net or "").rsplit("/", 1)[-1]
+    return bool(_POWER_NAME.match(base))
+
+
+def is_regulator(part):
+    """A voltage regulator (linear or switching): power ICs are placed between the power input and their loads,
+    after the connectors, instead of among the logic ICs."""
+    lib = (part.lib_id or "").lower().split(":")[0]
+    if lib.startswith(("regulator", "power_management")):
+        return True
+    names = {re.sub(r"[^A-Z]", "", (part.pin_names.get(part.fp.pads[i].num) or "").upper())
+             for i in part.pad_net}
+    power = {"VIN", "VI", "IN", "VOUT", "VO", "OUT", "GND", "ADJ", "EN", "SHDN", "BP", "NR", "PG", "FB", "SW",
+             "BST", "BOOT", "NC", "TAB", "PGND", "AGND", "VCC", "VS", "LX"}
+    return 0 < len(part.fp.pads) <= 8 and names and names <= power and bool(names & {"VOUT", "VO", "OUT", "SW", "LX"})
 
 
 # ================================================================== netlist -> parts
@@ -372,6 +395,7 @@ class Placer:
     decap = "tight"          # "tight": decaps right at their pin; "ring": outside the IC fan-out ring
     HOLE_R, HOLE_INSET, HOLE_RING = 1.6, 3.5, 3.5    # M3: drill radius, centre -> edge, centre -> courtyards
     TWO_HOLES_BELOW = 35.0    # boards with a shorter side than this get 2 holes (opposite corners), not 4
+    power_after = False       # regulators after the connectors (between power input and loads), not with the ICs
 
     def __init__(self, parts, rules):
         self.parts, self.rules = parts, rules
@@ -519,9 +543,23 @@ class Placer:
             return sum(xs) / len(xs), sum(ys) / len(ys)
         return 0.0, 0.0
 
-    def place_one(self, part, rots, step, max_r, keep):
+    def power_target(self, part):
+        """A regulator's spot: midway between where its input comes from and where its output goes, each net
+        counted once (a microcontroller's many supply pins must not outvote the input connector)."""
+        cents = []
+        for n in set(part.pad_net.values()):
+            if is_ground_net(n):
+                continue
+            pts = [self.pad_xy(p, i) for p, i in self.placed_pads(n, part)]
+            if pts:
+                cents.append((sum(q[0] for q in pts) / len(pts), sum(q[1] for q in pts) / len(pts)))
+        if not cents:
+            return None
+        return sum(c[0] for c in cents) / len(cents), sum(c[1] for c in cents) / len(cents)
+
+    def place_one(self, part, rots, step, max_r, keep, target=None):
         self._claim = None
-        tx, ty = self.target(part)
+        tx, ty = target or self.target(part)
         claim = self._claim
         cx0, cy0, cx1, cy1 = part.courtyard(0, (0, 0))
         # start the spiral so the part's body centre (not its origin) lands on the target
@@ -791,7 +829,9 @@ class Placer:
                     self.place_one(x, (0, 90), 0.4, 60, 40)
         if first is not None and first.kind == "ic":
             crystals_of(first)
-        core = [p for p in rest if p.kind == "ic" and not p.edge_part]
+        power = [p for p in rest if p.kind == "ic" and not p.edge_part and is_regulator(p)] \
+            if self.power_after else []
+        core = [p for p in rest if p.kind == "ic" and not p.edge_part and p not in power]
         edge = [p for p in rest if p.edge_part]
         small = [p for p in rest if p.kind not in ("ic", "connector") and not p.edge_part]
         small += [p for p in rest if p.kind == "connector" and not p.edge_part]
@@ -807,6 +847,12 @@ class Placer:
                 self.anchor_edge(nxt)
             elif not self.place_edge(nxt):
                 self.place_one(nxt, (0, 90, 180, 270), 1.0, 80, 60)
+        # regulators after the connectors: between the power input and the parts they feed (power flows one way)
+        for p in sorted(power, key=lambda p: (-self.links(p), p.ref)):
+            if not self.reg:
+                self.put(p, (0.0, 0.0), 0)
+            else:
+                self.place_one(p, (0, 90, 180, 270), 0.5, 80, 60, target=self.power_target(p))
 
         def decoupling(p):
             nets = set(p.pad_net.values())
@@ -883,6 +929,7 @@ class Router:
     def __init__(self, parts, nets, board, rules, holes):
         self.parts, self.rules, self.board, self.holes = parts, rules, board, holes
         self.net_ids = {n: i + 1 for i, n in enumerate(sorted(nets))}
+        self.supply_ids = {i for n, i in self.net_ids.items() if is_supply(n) and not is_ground_net(n)}
         self.nets = nets
         self.fast_ids = {self.net_ids[n] for n in nets if is_fast_net(n)}
         g = rules.grid
@@ -1208,6 +1255,8 @@ class Router:
         VIA = TUNE["via_mm"] / g          # a via costs like this many mm of track (2 by default)
         DIAG, WRONG, RIP = TUNE["diag"], TUNE["wrong_dir"], TUNE["ripup_penalty"]
         bottom = max(1.0, self.rules.bottom_cost)   # every bottom-layer track cuts the ground plane under it
+        if bottom > 1.0 and net in self.supply_ids:
+            bottom *= max(1.0, TUNE["supply_bottom"])
         INF = float("inf")
         dist = {}
         prev = {}
@@ -1556,6 +1605,40 @@ def tracks_under_parts(res):
 
 # ================================================================== main entry
 # decoupling-cap placement profiles, tried in order until a board routes completely
+def routed_quality(lay):
+    """A routed layout's quality (lower is better, for layouts equally complete): track length, plus bottom-layer
+    track three times over (it cuts the ground plane), plus 2 mm per via."""
+    tracks, vias = lay["best"][1], lay["best"][2]
+    length = bottom = 0.0
+    for t in tracks:
+        (xa, ya), (xb, yb) = t["start"], t["end"]
+        L = math.hypot(xb - xa, yb - ya)
+        length += L
+        if t["layer"] == "B.Cu":
+            bottom += L
+    return round(length + 3.0 * bottom + 2.0 * len(vias), 3)
+
+
+def placement_score(parts, bounds):
+    """Placement quality before routing (lower is better): board area plus 3 x the estimated wiring (half the
+    perimeter of each net's pin box; supplies half weight, ground none: it becomes a plane)."""
+    area = (bounds["left"] + bounds["right"]) * (bounds["top"] + bounds["bottom"])
+    nets = {}
+    for p in parts.values():
+        if not p.placed:
+            continue
+        for i, n in p.pad_net.items():
+            b = p.pad_shape(p.fp.pads[i]).bbox()
+            nets.setdefault(n, []).append(((b[0] + b[2]) / 2, (b[1] + b[3]) / 2))
+    wire = 0.0
+    for n, pts in nets.items():
+        if len(pts) < 2 or is_ground_net(n):
+            continue
+        xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+        wire += (0.5 if is_supply(n) else 1.0) * ((max(xs) - min(xs)) + (max(ys) - min(ys)))
+    return area + 3.0 * wire
+
+
 PLACEMENT_PROFILES = (
     {"decap": "tight", "TIGHT_DECAP": 0.05, "BLOCK_W": 2.0, "CORRIDOR": 2.0},   # rail pad right at the pin
     {"decap": "tight", "TIGHT_DECAP": 0.45, "BLOCK_W": 4.0, "CORRIDOR": 3.0},   # a track channel around each cap
@@ -1563,16 +1646,35 @@ PLACEMENT_PROFILES = (
 )
 
 
-def _place_and_route(parts, nets, rules, profile, deadline, skip=()):
-    """Place with one profile, draw the outline and holes, route. Returns the layout (positions, router...)."""
-    placer = Placer(parts, rules)
-    for k, v in profile.items():
-        setattr(placer, k, v)
-    placer.run()
-
-    # outline: flush with the edge parts, BOARD_MARGIN outside everything else; then the mounting holes
-    bounds = placer.outline()
-    holes, bounds = placer.mounting_holes(bounds)
+def _place_and_route(parts, nets, rules, profile, deadline, skip=(), pick=0):
+    """Place with one profile, draw the outline and holes, route. Returns the layout (positions, router...).
+    pick: 0 routes the better-scoring of the placement variants, 1 the other one."""
+    # placement is cheap next to routing: place with the regulators among the ICs and after the connectors, keep
+    # the placement with the smaller board and shorter estimated wiring, route only that one
+    tried, failure = [], None
+    options = (False, True) if any(is_regulator(p) for p in parts.values() if p.kind == "ic") else (False,)
+    for power_after in options:
+        for p in parts.values():
+            p.placed, p.edge, p.x, p.y, p.rot = False, None, 0.0, 0.0, 0
+        placer = Placer(parts, rules)
+        for k, v in profile.items():
+            setattr(placer, k, v)
+        placer.power_after = power_after
+        try:
+            placer.run()
+        except PCBError as e:
+            failure = e
+            continue
+        bounds = placer.outline()
+        holes, bounds = placer.mounting_holes(bounds)
+        tried.append((placement_score(parts, bounds), power_after, placer, holes, bounds,
+                      {r: (p.x, p.y, p.rot, p.edge, p.placed) for r, p in parts.items()}))
+    if not tried:
+        raise failure
+    tried.sort(key=lambda t: t[0])
+    _, power_after, placer, holes, bounds, pos = tried[min(pick, len(tried) - 1)]
+    for r, (x, y, rot, edge, placed) in pos.items():
+        parts[r].x, parts[r].y, parts[r].rot, parts[r].edge, parts[r].placed = x, y, rot, edge, placed
     bx0, by0, bx1, by1 = -bounds["left"], -bounds["top"], bounds["right"], bounds["bottom"]
     ox, oy = 100.0 - bx0, 100.0 - by0
     for p in parts.values():
@@ -1660,24 +1762,36 @@ def _layout(parts, nets, rules, t0, skip=()):
         # that cannot route completely that way is routed again without them: a connected board comes first
         # relax in steps, completeness first but giving up as little as possible: the signal-integrity preferences
         # go first (parts stay clear of tracks), the no-tracks-under-parts rule only as the last resort
-        steps = [rules]
+        # a second placement variant (regulators placed after the connectors, or among the ICs) is tried before any
+        # rule is relaxed: a different placement costs nothing in quality
+        steps = [(rules, 0)]
+        if any(is_regulator(p) for p in parts.values() if p.kind == "ic"):
+            steps.append((rules, 1))
         si = replace(rules, bottom_cost=1.0, fast_spacing=0.0) if strict else rules
         if strict:
-            steps.append(si)
+            steps.append((si, None))            # None: the placement variant that came closest so far
         if rules.body_keepout and rules.body_relax:
-            steps.append(replace(si, body_keepout=False))
+            steps.append((replace(si, body_keepout=False), None))
         share = (end - now) / len(steps)
-        tries = [(r_, now + share * (i + 1)) for i, r_ in enumerate(steps)]
-        for r_, dl in tries:
+        tries = [(r_, pk, now + share * (i + 1)) for i, (r_, pk) in enumerate(steps)]
+        closest = None                          # (missing, quality, pick) of the strict placement variants
+        for r_, pk, dl in tries:
             for p in parts.values():
                 p.x = p.y = 0.0
                 p.rot, p.placed, p.edge = 0, False, None
-            lay = _place_and_route(parts, nets, r_, profile, dl, skip)
+            use = pk if pk is not None else (closest[2] if closest else 0)
+            lay = _place_and_route(parts, nets, r_, profile, dl, skip, pick=use)
+            if pk is not None:
+                c = (lay["best"][0], routed_quality(lay), pk)
+                closest = c if closest is None or c < closest else closest
             lay["profile"], lay["relaxed"] = k, r_ is not rules
             lay["body_keepout"] = r_.body_keepout
-            if best_layout is None or lay["best"][0] < best_layout["best"][0]:
+            if best_layout is None or (lay["best"][0], routed_quality(lay)) < \
+                    (best_layout["best"][0], routed_quality(best_layout)):
                 best_layout = lay
-            if lay["best"][0] == 0:
+            # the two placement variants are both routed and the better finished board kept: a placement
+            # score cannot see how crowded the routing gets
+            if lay["best"][0] == 0 and not (pk == 0 and (r_, 1) in steps):
                 break
         if best_layout["best"][0] == 0:
             break
@@ -1840,6 +1954,10 @@ def generate_pcb(netlist, out_path, project="circuitproof", rules=None, fplib=No
         res = _finish(parts, nets, r, lay, gnd, plane_mode=plane_mode, notes=nts)
         if res is None:                 # the finished plane failed its checks: GND as routed tracks
             nts.append("GND kept as routed tracks: the computed plane failed its checks.")
+            # start again from the board as routed: the plane attempt took the GND tracks out and added vias
+            router = lay["router"]
+            router.tracks, router.vias = list(lay["best"][1]), list(lay["best"][2])
+            router.rebuild()
             res = _finish(parts, nets, r, lay, gnd, plane_mode=False, notes=nts)
         missing = _missing_links(parts, nets, res[0], gnd)
         return res, nts, lay, missing, si_review(res[0], gnd)

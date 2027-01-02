@@ -37,6 +37,7 @@ RANGES = {
     "ic_gap": (1.5, 4.5),
     "bottom_cost": (1.5, 5.0),
     "tight_xtal": (0.1, 0.8),
+    "supply_bottom": (1.0, 5.0),
 }
 ROUTE_TIME = 12.0          # the public site's routing budget for auto layers: tune for what visitors get
 
